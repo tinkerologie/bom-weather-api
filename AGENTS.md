@@ -33,3 +33,17 @@ uv run ruff format . && uv run ruff check . && uv run mypy
 Bump `src/bom_weather_api/_version.py` (SemVer), update `CHANGELOG.md`, then
 publish a GitHub release tagged `vX.Y.Z`. The release workflow checks the tag
 against the version and publishes to PyPI with trusted publishing.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues via the `gh` CLI (PRs as a request surface: no). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/agents/domain.md`.
