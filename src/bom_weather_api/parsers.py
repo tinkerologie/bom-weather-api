@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
+import math
 import re
 import struct
 from typing import TYPE_CHECKING, Any, Final
@@ -24,7 +25,6 @@ from .models import (
     ForecastLocation,
     HourlyForecast,
     HourlyForecastPoint,
-    NowForecast,
     Observation,
     Station,
     WarningDetails,
@@ -324,73 +324,130 @@ def _observation(station: Element, station_id: str) -> Observation:
 # --- BoM app API (JSON) ------------------------------------------------------
 
 
-def _local_date_key(value: datetime, offset: timedelta | None) -> Any:
-    # BoM app API dates are local midnight expressed in UTC. Shift to local noon
-    # first so a daylight-saving change can never move the date.
-    local = value + (offset or timedelta()) + timedelta(hours=12)
-    return local.date()
+_EXTENDED_TEXT_KEYS: Final[tuple[str, ...]] = (
+    "locality_text",
+    "metropolitan_text",
+    "public_district_text",
+    "coast_text",
+    "region_text",
+)
+_FIRE_RATING_KEYS: Final[tuple[str, ...]] = (
+    "fire_district_code",
+    "public_district_code",
+)
+_FIRE_TEXT_KEYS: Final[tuple[str, ...]] = (
+    "locality_text",
+    "metropolitan_text",
+    "public_district_text",
+    "region_text",
+)
 
 
-def _uv_category(value: Any) -> str | None:
-    category = _str(value)
-    if category is None:
+def _first_str(mapping: Any, keys: tuple[str, ...]) -> str | None:
+    if not isinstance(mapping, Mapping):
         return None
-    return {"veryhigh": "very_high", "very high": "very_high"}.get(
-        category.lower(), category.lower()
+    for key in keys:
+        if (value := _str(mapping.get(key))) is not None:
+            return value
+    return None
+
+
+def _uv_category_from_index(uv_index: float | None) -> str | None:
+    if uv_index is None:
+        return None
+    rounded = round(uv_index)
+    if rounded < 3:
+        return "low"
+    if rounded < 6:
+        return "moderate"
+    if rounded < 8:
+        return "high"
+    if rounded < 11:
+        return "very_high"
+    return "extreme"
+
+
+def _daily_entries_by_date(
+    data: Mapping[str, Any],
+    *,
+    label: str,
+    fallback_timezone: str | None,
+) -> dict[date, Mapping[str, Any]]:
+    daily = _get(data, "fcst", "daily")
+    if not isinstance(daily, list):
+        raise BomParseError(f"{label} response has no daily forecast list")
+    tz = _zoneinfo(_str(_get(data, "meta", "local_timezone"))) or _zoneinfo(
+        _str(fallback_timezone)
     )
+    if tz is None:
+        return {}
+    by_date: dict[date, Mapping[str, Any]] = {}
+    for entry in daily:
+        if not isinstance(entry, Mapping):
+            continue
+        date_utc = _datetime(entry.get("date_utc"))
+        if date_utc is None or date_utc.tzinfo is None:
+            continue
+        by_date[date_utc.astimezone(tz).date()] = entry
+    return by_date
 
 
-def merge_legacy_daily(
-    forecast: DailyForecast, data: Mapping[str, Any]
+def merge_daily_extras(
+    forecast: DailyForecast,
+    *,
+    daily: Mapping[str, Any] | None = None,
+    texts: Mapping[str, Any] | None = None,
+    astro: AstroForecast | None = None,
+    timezone: str | None = None,
 ) -> DailyForecast:
-    """Add extended text, UV, fire danger and sun times from the BoM app API."""
-    offset = forecast.days[0].start.utcoffset() if forecast.days else None
-    extras: dict[Any, Mapping[str, Any]] = {}
-    now: NowForecast | None = None
-    for item in data.get("data") or ():
-        if (
-            not isinstance(item, Mapping)
-            or (when := _datetime(item.get("date"))) is None
-        ):
-            continue
-        extras[_local_date_key(when, offset)] = item
-        if now is None and isinstance(item.get("now"), Mapping):
-            now_data = item["now"]
-            now = NowForecast(
-                is_night=now_data.get("is_night")
-                if isinstance(now_data.get("is_night"), bool)
-                else None,
-                now_label=_str(now_data.get("now_label")),
-                now_temp=_float(now_data.get("temp_now")),
-                later_label=_str(now_data.get("later_label")),
-                later_temp=_float(now_data.get("temp_later")),
-            )
-
-    days = []
-    for day in forecast.days:
-        extra = extras.get(day.date)
-        if extra is None:
-            days.append(day)
-            continue
-        legacy_min = _float(_get(extra, "rain", "amount", "min"))
-        legacy_max = _float(_get(extra, "rain", "amount", "max"))
-        has_range = day.rain_amount_min is not None
-        days.append(
-            replace(
-                day,
-                rain_amount_min=day.rain_amount_min if has_range else legacy_min,
-                rain_amount_max=day.rain_amount_max if has_range else legacy_max,
-                extended_text=_str(extra.get("extended_text")),
-                uv_index=_float(_get(extra, "uv", "max_index")),
-                uv_category=_uv_category(_get(extra, "uv", "category")),
-                uv_start=_datetime(_get(extra, "uv", "start_time")),
-                uv_end=_datetime(_get(extra, "uv", "end_time")),
-                fire_danger=_str(extra.get("fire_danger")),
-                sunrise=_datetime(_get(extra, "astronomical", "sunrise_time")),
-                sunset=_datetime(_get(extra, "astronomical", "sunset_time")),
-            )
+    """Merge ``apikey/v1`` daily UV, texts, and astro onto a Précis Forecast."""
+    daily_by_date = (
+        _daily_entries_by_date(
+            daily, label="Daily forecast", fallback_timezone=timezone
         )
-    return replace(forecast, days=tuple(days), now=now)
+        if daily is not None
+        else {}
+    )
+    texts_by_date = (
+        _daily_entries_by_date(
+            texts, label="Forecast texts", fallback_timezone=timezone
+        )
+        if texts is not None
+        else {}
+    )
+    astro_by_date = astro.days if astro is not None else {}
+
+    days: list[DailyForecastDay] = []
+    for day in forecast.days:
+        updates: dict[str, Any] = {}
+        if (daily_entry := daily_by_date.get(day.date)) is not None:
+            radiation = _get(daily_entry, "atm", "surf_air", "radiation")
+            raw_uv = _float(_get(radiation, "uv_clear_sky_max_code"), 1)
+            uv_index = (
+                raw_uv
+                if raw_uv is not None and math.isfinite(raw_uv) and raw_uv >= 0
+                else None
+            )
+            updates.update(
+                uv_index=uv_index,
+                uv_category=_uv_category_from_index(uv_index),
+                uv_start=_datetime(_get(radiation, "uv_period_start")),
+                uv_end=_datetime(_get(radiation, "uv_period_end")),
+            )
+        if (texts_entry := texts_by_date.get(day.date)) is not None:
+            weather = _get(texts_entry, "atm", "surf_air", "weather")
+            fire_danger = _get(texts_entry, "terr", "surf_land", "fire_danger")
+            updates.update(
+                extended_text=_first_str(weather, _EXTENDED_TEXT_KEYS),
+                fire_danger=(
+                    _first_str(_get(fire_danger, "rating"), _FIRE_RATING_KEYS)
+                    or _first_str(fire_danger, _FIRE_TEXT_KEYS)
+                ),
+            )
+        if (astro_day := astro_by_date.get(day.date)) is not None:
+            updates.update(sunrise=astro_day.sunrise, sunset=astro_day.sunset)
+        days.append(replace(day, **updates) if updates else day)
+    return replace(forecast, days=tuple(days), now=None)
 
 
 def parse_legacy_hourly(data: Mapping[str, Any]) -> HourlyForecast:

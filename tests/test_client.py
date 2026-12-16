@@ -34,12 +34,30 @@ from .conftest import (
     BRISBANE_GEOHASH,
     FakeTransport,
     api_url,
+    ftp_file,
     load_api_json,
     load_json,
     url,
 )
 
 BRISBANE = Coordinate(latitude=-27.4808, longitude=153.0389)
+
+
+def _brisbane_precis_dec2026() -> bytes:
+    """Shift IDQ11295.xml dates to 2026-12-16..2026-12-22 to match API fixtures."""
+    xml = ftp_file("IDQ11295.xml").decode("utf-8")
+    for old, new in (
+        ("2026-10-28", "2026-12-16"),
+        ("2026-10-29", "2026-12-17"),
+        ("2026-10-30", "2026-12-18"),
+        ("2026-10-31", "2026-12-19"),
+        ("2026-11-01", "2026-12-20"),
+        ("2026-11-02", "2026-12-21"),
+        ("2026-11-03", "2026-12-22"),
+        ("2026-11-04", "2026-12-23"),
+    ):
+        xml = xml.replace(old, new)
+    return xml.encode("utf-8")
 
 
 async def _brisbane(client: BomClient) -> ForecastLocation:
@@ -138,57 +156,270 @@ async def test_unknown_state(client: BomClient) -> None:
         await client.get_stations("XX")
 
 
-async def test_get_daily_forecast(client: BomClient, mock_api: aiointercept) -> None:
+async def test_get_daily_forecast(
+    client: BomClient, transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    transport.files["/anon/gen/fwo/IDQ11295.xml"] = _brisbane_precis_dec2026()
     mock_api.get(
-        url(f"/locations/{BRISBANE_GEOHASH}/forecasts/daily"),
-        payload=load_json("daily.json"),
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/daily/689/350"),
+        payload=load_api_json("daily.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/texts"),
+        payload=load_api_json("texts.json"),
+    )
+    mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        payload=load_api_json("astro.json"),
     )
     forecast = await client.get_daily_forecast(await _brisbane(client))
 
-    assert forecast.issued_at == datetime(2026, 10, 28, 1, 30, 41, tzinfo=UTC)
-    assert forecast.next_issue_at == datetime(2026, 10, 28, 5, 10, tzinfo=UTC)
+    # FTP Précis metadata and base fields remain strictly authoritative.
+    assert forecast.issued_at == datetime(2026, 12, 16, 1, 30, 41, tzinfo=UTC)
+    assert forecast.next_issue_at == datetime(2026, 12, 16, 5, 10, tzinfo=UTC)
+    assert forecast.now is None
     assert len(forecast.days) == 7
+
     today = forecast.days[0]
-    assert today.date == date(2026, 10, 28)
+    assert today.date == date(2026, 12, 16)
     assert today.temp_max == 29.0
     assert today.temp_min is None
     assert today.icon_code == 11
     assert today.icon_descriptor == "shower"
     assert today.short_text == "Shower or two."
     assert today.rain_chance == 50
-    # The précis has no range for Brisbane today; the app API supplies it.
-    assert today.rain_amount_range == "1 to 6 mm"
+    assert today.rain_amount_min is None
+    assert today.rain_amount_max is None
+    assert today.rain_amount_range is None
     assert (
         today.extended_text
-        == "Partly cloudy. Medium chance of showers, becoming less likely in the evening. Light winds."
+        == "Partly cloudy. Medium chance of showers, most likely in the afternoon and evening. The chance of a thunderstorm in the afternoon and evening. Light winds."
     )
-    assert today.uv_index == 11
+    assert today.uv_index == 12.9
     assert today.uv_category == "extreme"
-    assert today.uv_start == datetime(2026, 10, 27, 21, 30, tzinfo=UTC)
+    assert today.uv_start == datetime(2026, 12, 15, 21, 20, tzinfo=UTC)
+    assert today.uv_end == datetime(2026, 12, 16, 5, 50, tzinfo=UTC)
     assert today.fire_danger == "Moderate"
-    assert today.sunrise == datetime(2026, 10, 27, 19, 0, 17, tzinfo=UTC)
-    assert forecast.now is not None
-    assert forecast.now.now_label == "Max"
-    assert forecast.now.later_temp == 17.0
+    assert today.sunrise == datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC)
+    assert today.sunset == datetime(2026, 12, 16, 8, 39, 34, tzinfo=UTC)
+
     tomorrow = forecast.days[1]
-    assert tomorrow.date == date(2026, 10, 29)
+    assert tomorrow.date == date(2026, 12, 17)
     assert tomorrow.temp_min == 17.0
+    assert tomorrow.temp_max == 28.0
+    assert tomorrow.uv_index == 12.4
+    assert tomorrow.uv_category == "extreme"
+    assert tomorrow.fire_danger == "Moderate"
     assert tomorrow.extended_text is not None
+    assert tomorrow.sunrise == datetime(2026, 12, 16, 18, 47, 36, tzinfo=UTC)
+
+    day4 = forecast.days[4]
+    assert (day4.rain_amount_min, day4.rain_amount_max) == (0.0, 6.0)
+    assert day4.uv_index is None
+    assert day4.fire_danger is None
+
+
+async def test_get_daily_forecast_query_params_and_cache(
+    client: BomClient, transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    transport.files["/anon/gen/fwo/IDQ11295.xml"] = _brisbane_precis_dec2026()
+    place_mock = mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+    )
+    daily_mock = mock_api.get(
+        api_url("/forecasts/daily/689/350"),
+        payload=load_api_json("daily.json"),
+        repeat=True,
+    )
+    texts_mock = mock_api.get(
+        api_url("/forecasts/texts"),
+        payload=load_api_json("texts.json"),
+        repeat=True,
+    )
+    astro_mock = mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        payload=load_api_json("astro.json"),
+    )
+    location = await _brisbane(client)
+    await client.get_daily_forecast(location)
+
+    # Verify query params on daily and texts (Place Hierarchy excludes flood/tide).
+    all_calls = [call for calls in mock_api.requests.values() for call in calls]
+    daily_call = next(c for c in all_calls if "/forecasts/daily/689/350" in c.path)
+    assert daily_call.kwargs["query"] == {"timezone": ["Australia/Brisbane"]}
+    texts_call = next(c for c in all_calls if c.path.endswith("/forecasts/texts"))
+    assert texts_call.kwargs["query"]["timezone"] == ["Australia/Brisbane"]
+    aacs = texts_call.kwargs["query"]["aac"]
+    assert "QLD_PT001" in aacs
+    assert "QLD_FW015" in aacs
+    assert "QLD_PW015" in aacs
+    assert "QLD_FL057" not in aacs
+    assert "QLD_TP138" not in aacs
+
+    # Second call reuses 24h place cache and 15m astro cache.
+    await client.get_daily_forecast(location)
+    assert place_mock.call_count == 1
+    assert astro_mock.call_count == 1
+    assert daily_mock.call_count == 2
+    assert texts_mock.call_count == 2
 
 
 async def test_get_daily_forecast_extras_unavailable(
     client: BomClient, mock_api: aiointercept
 ) -> None:
-    mock_api.get(url(f"/locations/{BRISBANE_GEOHASH}/forecasts/daily"), status=500)
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        status=500,
+    )
+    mock_api.get(api_url("/forecasts/texts"), status=500)
+    mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        status=500,
+    )
     forecast = await client.get_daily_forecast(await _brisbane(client))
+    assert len(forecast.days) == 7
     assert forecast.days[0].short_text == "Shower or two."
     assert forecast.days[0].extended_text is None
+    assert forecast.days[0].uv_index is None
+    assert forecast.days[0].sunrise is None
     assert forecast.now is None
 
 
-async def test_get_daily_forecast_without_extras(client: BomClient) -> None:
+@pytest.mark.parametrize("failing", ["daily", "texts", "astro"])
+async def test_get_daily_forecast_partial_extras_degrade_independently(
+    client: BomClient,
+    transport: FakeTransport,
+    mock_api: aiointercept,
+    failing: str,
+) -> None:
+    transport.files["/anon/gen/fwo/IDQ11295.xml"] = _brisbane_precis_dec2026()
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+    )
+    if failing == "daily":
+        mock_api.get(api_url("/forecasts/daily/689/350"), status=503)
+    else:
+        mock_api.get(
+            api_url("/forecasts/daily/689/350"), payload=load_api_json("daily.json")
+        )
+    if failing == "texts":
+        mock_api.get(api_url("/forecasts/texts"), status=503)
+    else:
+        mock_api.get(api_url("/forecasts/texts"), payload=load_api_json("texts.json"))
+    if failing == "astro":
+        mock_api.get(
+            api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+            status=503,
+        )
+    else:
+        mock_api.get(
+            api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+            payload=load_api_json("astro.json"),
+        )
+
+    forecast = await client.get_daily_forecast(await _brisbane(client))
+    today = forecast.days[0]
+    assert today.short_text == "Shower or two."
+    assert (today.uv_index is None) is (failing == "daily")
+    assert (today.extended_text is None) is (failing == "texts")
+    assert (today.sunrise is None) is (failing == "astro")
+
+
+@pytest.mark.parametrize("malformed", ["daily", "texts"])
+async def test_get_daily_forecast_malformed_extras_preserves_other_extras(
+    client: BomClient,
+    transport: FakeTransport,
+    mock_api: aiointercept,
+    malformed: str,
+) -> None:
+    transport.files["/anon/gen/fwo/IDQ11295.xml"] = _brisbane_precis_dec2026()
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/daily/689/350"),
+        payload={"fcst": "broken"}
+        if malformed == "daily"
+        else load_api_json("daily.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/texts"),
+        payload={"fcst": None} if malformed == "texts" else load_api_json("texts.json"),
+    )
+    mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        payload=load_api_json("astro.json"),
+    )
+    # Minimal ForecastLocation without district AACs (as constructed by HA).
+    minimal_location = ForecastLocation(
+        aac="QLD_PT001",
+        name="Brisbane",
+        state="QLD",
+        coordinate=BRISBANE,
+        timezone="Australia/Brisbane",
+    )
+    forecast = await client.get_daily_forecast(minimal_location)
+    today = forecast.days[0]
+    assert (today.uv_index is None) is (malformed == "daily")
+    assert (today.extended_text is None) is (malformed == "texts")
+    assert today.sunrise == datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC)
+
+
+async def test_get_daily_forecast_place_failure_keeps_texts_and_astro(
+    client: BomClient, transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    transport.files["/anon/gen/fwo/IDQ11295.xml"] = _brisbane_precis_dec2026()
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        status=404,
+        body="<html>Access blocked</html>",
+        headers={"Content-Type": "text/html"},
+    )
+    texts_mock = mock_api.get(
+        api_url("/forecasts/texts"), payload=load_api_json("texts.json")
+    )
+    mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        payload=load_api_json("astro.json"),
+    )
+    forecast = await client.get_daily_forecast(await _brisbane(client))
+    today = forecast.days[0]
+    assert today.uv_index is None
+    assert today.extended_text is not None
+    assert today.fire_danger == "Moderate"
+    assert today.sunrise == datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC)
+    assert texts_mock.call_count == 1
+
+    # When location has no timezone and place resolution fails, texts is skipped
+    # while astro still merges.
+    no_tz_location = ForecastLocation(
+        aac="QLD_PT001", name="Brisbane", state="QLD", coordinate=BRISBANE
+    )
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        status=503,
+    )
+    forecast_no_tz = await client.get_daily_forecast(no_tz_location)
+    assert forecast_no_tz.days[0].uv_index is None
+    assert forecast_no_tz.days[0].extended_text is None
+    assert forecast_no_tz.days[0].sunrise == datetime(
+        2026, 12, 15, 18, 47, 13, tzinfo=UTC
+    )
+
+
+async def test_get_daily_forecast_without_extras(
+    client: BomClient, mock_api: aiointercept
+) -> None:
     forecast = await client.get_daily_forecast(await _brisbane(client), extras=False)
     assert forecast.days[0].temp_max == 29.0
+    assert not mock_api.requests
 
 
 async def test_get_daily_forecast_ftp_failure(
@@ -197,18 +428,35 @@ async def test_get_daily_forecast_ftp_failure(
     location = await _brisbane(client)
     transport.files["/anon/gen/fwo/IDQ11295.xml"] = BomConnectionError("down")
     mock_api.get(
-        url(f"/locations/{BRISBANE_GEOHASH}/forecasts/daily"),
-        payload=load_json("daily.json"),
+        api_url("/locations/places/details/place/bqld_pt001"),
+        status=500,
+    )
+    mock_api.get(api_url("/forecasts/texts"), status=500)
+    mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        status=500,
     )
     with pytest.raises(BomConnectionError):
         await client.get_daily_forecast(location)
 
 
-async def test_get_daily_forecast_unexpected_error(client: BomClient) -> None:
+async def test_get_daily_forecast_unexpected_error(
+    client: BomClient, mock_api: aiointercept
+) -> None:
     location = await _brisbane(client)
     with (
-        patch.object(client, "_legacy", side_effect=RuntimeError("boom")),
-        pytest.raises(RuntimeError),
+        patch.object(client, "_resolve_location", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        await client.get_daily_forecast(location)
+
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+    )
+    with (
+        patch.object(client, "_get_astro", side_effect=RuntimeError("astro boom")),
+        pytest.raises(RuntimeError, match="astro boom"),
     ):
         await client.get_daily_forecast(location)
 
