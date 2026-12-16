@@ -1101,7 +1101,7 @@ entry.data = {
     "latitude": town.coordinate.latitude,
     "longitude": town.coordinate.longitude,
     "timezone": town.timezone,
-    "station_id": station.id,        # e.g. "040913" (6-digit zero-padded)
+    "station_id": station.id,  # e.g. "040913" (6-digit zero-padded)
     "station_name": station.name,
 }
 ```
