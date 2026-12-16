@@ -68,6 +68,9 @@ def test_coordinate_helpers() -> None:
     ("bearing", "expected"),
     [
         (None, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (float("-inf"), None),
         (0, "N"),
         (11.24, "N"),
         (11.25, "NNE"),
@@ -133,6 +136,15 @@ def test_strip_html() -> None:
         )
         == "Active warning"
     )
+    assert (
+        strip_html("<svg></script><text>Hidden</text></svg><p>Visible</p>") == "Visible"
+    )
+    assert (
+        strip_html(
+            "<svg><svg><text>Inner</text></svg><text>Outer</text></svg><p>After</p>"
+        )
+        == "After"
+    )
     assert strip_html("<p>Temp &lt; 5&deg;C &amp; rising</p>") == "Temp < 5°C & rising"
     assert strip_html("<script>only script</script>") is None
     assert strip_html("<p></p>") is None
@@ -142,6 +154,11 @@ def test_strip_html() -> None:
 def test_float_rejects_bad_values() -> None:
     assert _float(True) is None
     assert _float("nan") is None
+    assert _float(float("nan")) is None
+    assert _float(float("inf")) is None
+    assert _float(float("-inf")) is None
+    assert _float("inf") is None
+    assert _float("-inf") is None
     assert _float("abc") is None
     assert _float(None) is None
     assert _float("1.25", 1) == 1.2
@@ -1220,6 +1237,40 @@ def test_parse_hourly_forecast_skips_invalid_entries() -> None:
     assert forecast.hours[0].wind_speed is None
     assert forecast.hours[0].wind_bearing is None
     assert forecast.hours[0].wind_direction is None
+
+
+@pytest.mark.parametrize(
+    ("raw_uv", "expected"),
+    [
+        (-0.5, None),
+        (-1, None),
+        (float("inf"), None),
+        (float("nan"), None),
+        (0.0, 0.0),
+        (5.44, 5.4),
+    ],
+)
+def test_parse_hourly_forecast_uv_guard(raw_uv: float, expected: float | None) -> None:
+    forecast = parse_hourly_forecast(
+        {
+            "fcst": [
+                {
+                    "1hourly": [
+                        {
+                            "time_utc": "2026-12-16T00:00:00Z",
+                            "atm": {
+                                "surf_air": {
+                                    "temp_cel": 25.0,
+                                    "radiation": {"uv_clear_sky_code": raw_uv},
+                                }
+                            },
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    assert forecast.hours[0].uv_index == expected
 
 
 @pytest.mark.parametrize(

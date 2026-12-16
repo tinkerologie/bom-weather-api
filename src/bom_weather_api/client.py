@@ -18,7 +18,7 @@ import logging
 import math
 import re
 import time
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, NoReturn, Self
 
 import aiohttp
 
@@ -74,8 +74,9 @@ if TYPE_CHECKING:
     from types import TracebackType
 
 _LOGGER = logging.getLogger(__name__)
-_AAC_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_AAC_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 _WARNING_ID_RE = re.compile(r"^ID[A-Z][0-9]{5}$")
+_MAX_WARNING_DETAIL_CONCURRENCY = 5
 
 
 class _TtlCache[K, V]:
@@ -97,9 +98,17 @@ class _TtlCache[K, V]:
         return value
 
     def set(self, key: K, value: V) -> None:
-        if key not in self._entries and len(self._entries) >= self._max_entries:
-            self._entries.pop(next(iter(self._entries)))
-        self._entries[key] = (time.monotonic() + self._ttl, value)
+        now = time.monotonic()
+        self._entries.pop(key, None)
+        if len(self._entries) >= self._max_entries:
+            while self._entries:
+                oldest_key = next(iter(self._entries))
+                if self._entries[oldest_key][0] > now:
+                    break
+                del self._entries[oldest_key]
+            if len(self._entries) >= self._max_entries:
+                self._entries.pop(next(iter(self._entries)))
+        self._entries[key] = (now + self._ttl, value)
 
 
 def _coord_cache_key(coordinate: Coordinate) -> tuple[float, float]:
@@ -227,8 +236,8 @@ class BomClient:
                     )
                 raw = await _read_bounded(response, MAX_API_RESPONSE_BYTES, path)
                 try:
-                    data: Any = json.loads(raw)
-                except (UnicodeDecodeError, ValueError) as err:
+                    data: Any = json.loads(raw, parse_constant=_reject_json_constant)
+                except (UnicodeDecodeError, ValueError, RecursionError) as err:
                     raise BomParseError(f"Invalid JSON returned for {path}") from err
         except TimeoutError as err:
             raise BomTimeoutError(f"Timeout requesting {path}") from err
@@ -274,15 +283,20 @@ class BomClient:
         self._coord_place_cache.set(coord_key, grid)
         return grid
 
-    async def _get_astro(self, coordinate: Coordinate) -> AstroForecast:
+    async def _get_astro(
+        self,
+        coordinate: Coordinate,
+        *,
+        fallback_timezone: str | None = None,
+    ) -> AstroForecast:
         """Fetch and cache astronomical sunrise/sunset times for a coordinate."""
         coord_key = _coord_cache_key(coordinate)
         if (cached := self._astro_cache.get(coord_key)) is not None:
             return cached
         data = await self._api_get(
-            f"/forecasts/astro/{coordinate.longitude}/{coordinate.latitude}"
+            f"/forecasts/astro/{coordinate.longitude:.6f}/{coordinate.latitude:.6f}"
         )
-        astro = _parse(lambda: parse_astro(data))
+        astro = _parse(lambda: parse_astro(data, fallback_timezone=fallback_timezone))
         self._astro_cache.set(coord_key, astro)
         return astro
 
@@ -354,7 +368,7 @@ class BomClient:
 
         tz_name = grid.timezone if grid is not None else location.timezone
         tasks: dict[str, Awaitable[Any]] = {
-            "astro": self._get_astro(location.coordinate),
+            "astro": self._get_astro(location.coordinate, fallback_timezone=tz_name),
         }
         if grid is not None:
             tasks["daily"] = self._api_get(
@@ -394,7 +408,10 @@ class BomClient:
         Each extras source degrades independently on ``BomError`` while keeping
         the base Précis Forecast authoritative.
         """
-        product = PRECIS_PRODUCTS[location.product_state]
+        try:
+            product = PRECIS_PRODUCTS[location.product_state.upper()]
+        except KeyError as err:
+            raise ValueError(f"Unknown state: {location.product_state}") from err
         forecast_task = self._ftp(
             f"{FTP_FORECAST_DIR}/{product}.xml",
             partial(parse_precis, aac=location.aac),
@@ -421,17 +438,21 @@ class BomClient:
         if isinstance(extras_result, BaseException):
             raise extras_result
         daily_data, texts_data, astro_data, tz_name = extras_result
-        for name, apply in (
+        for name, payload, apply in (
             (
                 "daily",
+                daily_data,
                 partial(merge_daily_extras, daily=daily_data, timezone=tz_name),
             ),
             (
                 "texts",
+                texts_data,
                 partial(merge_daily_extras, texts=texts_data, timezone=tz_name),
             ),
-            ("astro", partial(merge_daily_extras, astro=astro_data)),
+            ("astro", astro_data, partial(merge_daily_extras, astro=astro_data)),
         ):
+            if payload is None:
+                continue
             try:
                 forecast = _parse(partial(apply, forecast))
             except BomError as err:
@@ -448,7 +469,7 @@ class BomClient:
         hourly_data, three_hourly_data, astro_result = await asyncio.gather(
             self._api_get(f"/forecasts/1hourly/{grid.x}/{grid.y}", params=params),
             self._api_get(f"/forecasts/3hourly/{grid.x}/{grid.y}", params=params),
-            self._get_astro(coordinate),
+            self._get_astro(coordinate, fallback_timezone=grid.timezone),
             return_exceptions=True,
         )
         if isinstance(hourly_data, BaseException):
@@ -492,8 +513,19 @@ class BomClient:
         warnings = _parse(lambda: parse_warnings(data))
         if not details or not warnings:
             return warnings
+        semaphore = asyncio.Semaphore(_MAX_WARNING_DETAIL_CONCURRENCY)
+
+        async def _fetch_detail(warning: WeatherWarning) -> WarningDetails | None:
+            if not _WARNING_ID_RE.fullmatch(warning.id):
+                _LOGGER.debug(
+                    "Skipping warning detail fetch for unexpected ID: %s", warning.id
+                )
+                return None
+            async with semaphore:
+                return await self.get_warning(warning.id)
+
         results = await asyncio.gather(
-            *(self.get_warning(warning.id) for warning in warnings),
+            *(_fetch_detail(warning) for warning in warnings),
             return_exceptions=True,
         )
         enriched: list[WeatherWarning] = []
@@ -537,15 +569,21 @@ def _is_json_content_type(content_type: str) -> bool:
     return mime == "application/json" or mime.endswith("+json")
 
 
+def _reject_json_constant(value: str) -> NoReturn:
+    raise ValueError(f"Non-standard JSON constant: {value}")
+
+
 async def _read_bounded(
     response: aiohttp.ClientResponse, max_bytes: int, path: str
-) -> bytes:
+) -> bytearray:
+    if response.content_length is not None and response.content_length > max_bytes:
+        raise BomParseError(f"Response too large for {path}")
     buf = bytearray()
     async for chunk in response.content.iter_chunked(65536):
-        buf.extend(chunk)
-        if len(buf) > max_bytes:
+        if len(buf) + len(chunk) > max_bytes:
             raise BomParseError(f"Response too large for {path}")
-    return bytes(buf)
+        buf.extend(chunk)
+    return buf
 
 
 def _retry_after(headers: Mapping[str, str]) -> int | None:

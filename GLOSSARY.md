@@ -9,7 +9,7 @@ A BoM précis forecast town identified by an AAC (for example `QLD_PT001`) with 
 _Avoid_: Place, town, city, suburb
 
 **AAC (Area Code)**:
-A Bureau of Meteorology geographic area identifier, such as `QLD_PT001` (précis town), `QLD_PW015` (public district), or `QLD_FA001` (fire district).
+A Bureau of Meteorology geographic area identifier, such as `QLD_PT001` (précis town), `QLD_PW015` (public district), or `QLD_FW015` (fire district).
 _Avoid_: Geocode, region code, location code
 
 **Forecast Grid Cell**:
