@@ -6,6 +6,7 @@ and DBF parsers in a worker thread.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -29,6 +30,8 @@ from .models import (
     Station,
     WarningDetails,
     WeatherWarning,
+    bearing_to_compass,
+    icon_descriptor,
     strip_html,
 )
 
@@ -393,40 +396,6 @@ def merge_legacy_daily(
     return replace(forecast, days=tuple(days), now=now)
 
 
-def parse_legacy_hourly(data: Mapping[str, Any]) -> HourlyForecast:
-    """Parse a BoM app API hourly forecast."""
-    hours: list[HourlyForecastPoint] = []
-    for item in data.get("data") or ():
-        if (
-            not isinstance(item, Mapping)
-            or (time := _datetime(item.get("time"))) is None
-        ):
-            continue
-        is_night = item.get("is_night")
-        hours.append(
-            HourlyForecastPoint(
-                time=time,
-                temperature=_float(item.get("temp")),
-                apparent_temperature=_float(item.get("temp_feels_like")),
-                dew_point=_float(item.get("dew_point")),
-                humidity=_int(item.get("relative_humidity")),
-                wind_speed=_float(_get(item, "wind", "speed_kilometre")),
-                wind_gust=_float(_get(item, "wind", "gust_speed_kilometre")),
-                wind_direction=_str(_get(item, "wind", "direction")),
-                rain_chance=_int(_get(item, "rain", "chance")),
-                rain_amount_min=_float(_get(item, "rain", "amount", "min")),
-                rain_amount_max=_float(_get(item, "rain", "amount", "max")),
-                uv_index=_float(item.get("uv")),
-                icon_descriptor=_str(item.get("icon_descriptor")),
-                is_night=is_night if isinstance(is_night, bool) else None,
-            )
-        )
-    return HourlyForecast(
-        issued_at=_datetime(_get(data, "metadata", "issue_time")),
-        hours=tuple(hours),
-    )
-
-
 def parse_legacy_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
     """Parse a BoM app API warnings list, excluding cancellations."""
     warnings: list[WeatherWarning] = []
@@ -609,3 +578,198 @@ def parse_astro(
             sunset=_datetime(_get(entry, "astro", "sunset_utc")),
         )
     return AstroForecast(timezone=tz_name, days=days)
+
+
+# --- BoM apikey/v1 hourly forecast parser ------------------------------------
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ThreeHourlyBucket:
+    """Weather icon and precipitation summary for a 3-hour UTC interval."""
+
+    start: datetime
+    end: datetime
+    icon_descriptor: str | None
+    rain_chance: int | None
+    rain_amount_max: float | None
+
+
+def _mps_to_kmh(value: Any) -> float | None:
+    mps = _float(value)
+    return round(mps * 3.6, 1) if mps is not None else None
+
+
+def _resolve_tz(*names: Any) -> ZoneInfo | None:
+    for name in names:
+        if (tz := _zoneinfo(_str(name))) is not None:
+            return tz
+    return None
+
+
+def _parse_three_hourly_buckets(
+    data: Mapping[str, Any] | None,
+) -> tuple[list[datetime], list[_ThreeHourlyBucket]]:
+    if data is None:
+        return [], []
+    fcst = data.get("fcst")
+    if not isinstance(fcst, list):
+        raise BomParseError("3-hourly forecast response has no fcst list")
+    buckets: list[_ThreeHourlyBucket] = []
+    for day in fcst:
+        if not isinstance(day, Mapping):
+            continue
+        entries = day.get("3hourly")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            start = _datetime(entry.get("start_time_utc"))
+            end = _datetime(entry.get("end_time_utc"))
+            if (
+                start is None
+                or end is None
+                or start.tzinfo is None
+                or end.tzinfo is None
+                or start >= end
+            ):
+                continue
+            surf_air = _get(entry, "atm", "surf_air")
+            precip = _get(surf_air, "precip")
+            buckets.append(
+                _ThreeHourlyBucket(
+                    start=start,
+                    end=end,
+                    icon_descriptor=icon_descriptor(
+                        _int(_get(surf_air, "weather", "icon_code"))
+                    ),
+                    rain_chance=_int(_get(precip, "precip_any_probability_percent")),
+                    rain_amount_max=_float(
+                        _get(precip, "exceeding_25percentchance_total_mm"), 1
+                    ),
+                )
+            )
+    buckets.sort(key=lambda bucket: bucket.start)
+    return [bucket.start for bucket in buckets], buckets
+
+
+def _match_bucket(
+    when: datetime,
+    starts: list[datetime],
+    buckets: list[_ThreeHourlyBucket],
+) -> _ThreeHourlyBucket | None:
+    index = bisect_right(starts, when) - 1
+    if index >= 0 and when < buckets[index].end:
+        return buckets[index]
+    return None
+
+
+def _is_night(
+    when: datetime,
+    astro: AstroForecast | None,
+    tz: ZoneInfo | None,
+) -> bool | None:
+    if astro is None or tz is None:
+        return None
+    local_date = when.astimezone(tz).date()
+    day = astro.days.get(local_date)
+    if (
+        day is None
+        or day.sunrise is None
+        or day.sunset is None
+        or day.sunrise.tzinfo is None
+        or day.sunset.tzinfo is None
+        or day.sunrise >= day.sunset
+        or day.sunrise.astimezone(tz).date() != local_date
+        or day.sunset.astimezone(tz).date() != local_date
+    ):
+        return None
+    return when < day.sunrise or when >= day.sunset
+
+
+def _has_hourly_atmosphere(point: HourlyForecastPoint) -> bool:
+    return any(
+        value is not None
+        for value in (
+            point.temperature,
+            point.apparent_temperature,
+            point.dew_point,
+            point.humidity,
+            point.wind_speed,
+            point.wind_gust,
+            point.wind_bearing,
+            point.uv_index,
+        )
+    )
+
+
+def parse_hourly_forecast(
+    hourly_data: Mapping[str, Any],
+    three_hourly_data: Mapping[str, Any] | None = None,
+    astro: AstroForecast | None = None,
+    *,
+    fallback_timezone: str | None = None,
+) -> HourlyForecast:
+    """Parse ``/forecasts/1hourly/{x}/{y}`` merged with 3-hourly and astro data."""
+    fcst = hourly_data.get("fcst")
+    if not isinstance(fcst, list):
+        raise BomParseError("Hourly forecast response has no fcst list")
+
+    starts, buckets = _parse_three_hourly_buckets(three_hourly_data)
+    tz = _resolve_tz(
+        _get(hourly_data, "meta", "local_timezone"),
+        fallback_timezone,
+        astro.timezone if astro is not None else None,
+    )
+
+    hours: list[HourlyForecastPoint] = []
+    for day in fcst:
+        if not isinstance(day, Mapping):
+            continue
+        entries = day.get("1hourly")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            when = _datetime(entry.get("time_utc"))
+            if when is None or when.tzinfo is None:
+                continue
+            surf_air = _get(entry, "atm", "surf_air")
+            wind = _get(surf_air, "wind")
+            wind_bearing = _float(_get(wind, "dirn_10m_deg_t"), 1)
+            bucket = _match_bucket(when, starts, buckets)
+            hours.append(
+                HourlyForecastPoint(
+                    time=when,
+                    temperature=_float(_get(surf_air, "temp_cel"), 1),
+                    apparent_temperature=_float(_get(surf_air, "temp_apparent_cel"), 1),
+                    dew_point=_float(_get(surf_air, "temp_dew_pt_cel"), 1),
+                    humidity=_int(_get(surf_air, "hum_relative_percent")),
+                    wind_speed=_mps_to_kmh(_get(wind, "speed_10m_avg_mps")),
+                    wind_gust=_mps_to_kmh(_get(wind, "gust_speed_10m_max_mps")),
+                    wind_direction=bearing_to_compass(wind_bearing),
+                    wind_bearing=wind_bearing,
+                    rain_chance=bucket.rain_chance if bucket is not None else None,
+                    rain_amount_min=None,
+                    rain_amount_max=(
+                        bucket.rain_amount_max if bucket is not None else None
+                    ),
+                    uv_index=_float(
+                        _get(surf_air, "radiation", "uv_clear_sky_code"), 1
+                    ),
+                    icon_descriptor=(
+                        bucket.icon_descriptor if bucket is not None else None
+                    ),
+                    is_night=_is_night(when, astro, tz),
+                )
+            )
+
+    hours.sort(key=lambda point: point.time)
+    while hours and not _has_hourly_atmosphere(hours[-1]):
+        hours.pop()
+
+    return HourlyForecast(
+        issued_at=_datetime(_get(hourly_data, "meta", "issue_time_utc")),
+        hours=tuple(hours),
+    )

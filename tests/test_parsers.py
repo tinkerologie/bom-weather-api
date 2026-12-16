@@ -11,6 +11,7 @@ from bom_weather_api import (
     BomParseError,
     Coordinate,
     DailyForecastDay,
+    HourlyForecastPoint,
     bearing_to_compass,
     compass_to_bearing,
     geohash_encode,
@@ -24,7 +25,7 @@ from bom_weather_api.parsers import (
     _float,
     merge_legacy_daily,
     parse_astro,
-    parse_legacy_hourly,
+    parse_hourly_forecast,
     parse_legacy_warnings,
     parse_locations,
     parse_observation,
@@ -81,6 +82,25 @@ def test_bearing_to_compass(bearing: float | None, expected: str | None) -> None
 )
 def test_compass_to_bearing(direction: str | None, expected: float | None) -> None:
     assert compass_to_bearing(direction) == expected
+
+
+def test_hourly_forecast_point_wind_bearing() -> None:
+    when = datetime(2026, 12, 15, 23, 0, tzinfo=UTC)
+    exact = HourlyForecastPoint(time=when, wind_direction="NNW", wind_bearing=329.8)
+    assert exact.wind_bearing == 329.8
+    assert exact.wind_direction == "NNW"
+
+    zero = HourlyForecastPoint(time=when, wind_direction="N", wind_bearing=0.0)
+    assert zero.wind_bearing == 0.0
+
+    fallback = HourlyForecastPoint(time=when, wind_direction="WSW")
+    assert fallback.wind_bearing == 247.5
+
+    calm = HourlyForecastPoint(time=when, wind_direction="CALM")
+    assert calm.wind_bearing is None
+
+    empty = HourlyForecastPoint(time=when)
+    assert empty.wind_bearing is None
 
 
 def test_icon_descriptor() -> None:
@@ -245,24 +265,6 @@ def test_parse_stations_and_observation_gaps() -> None:
     assert two.observed_at is None
     assert two.humidity is None
     assert parse_observation(OBSERVATIONS, "3") is None
-
-
-def test_parse_legacy_hourly_gaps() -> None:
-    forecast = parse_legacy_hourly(
-        {
-            "data": [
-                None,
-                {"time": None},
-                {"time": "2026-10-28T01:00:00Z", "is_night": 1, "wind": None},
-            ]
-        }
-    )
-    assert len(forecast.hours) == 1
-    hour = forecast.hours[0]
-    assert hour.is_night is None
-    assert hour.wind_speed is None
-    assert hour.wind_bearing is None
-    assert forecast.issued_at is None
 
 
 def test_parse_legacy_warnings_gaps() -> None:
@@ -573,3 +575,361 @@ def test_parse_astro_dst_and_edge_cases() -> None:
 def test_parse_astro_malformed(payload: dict[str, object]) -> None:
     with pytest.raises(BomParseError):
         parse_astro(payload)
+
+
+def test_parse_hourly_forecast_fixtures() -> None:
+    astro = parse_astro(load_api_json("astro.json"))
+    forecast = parse_hourly_forecast(
+        load_api_json("1hourly.json"),
+        load_api_json("3hourly.json"),
+        astro,
+    )
+    assert forecast.issued_at == datetime(2026, 12, 15, 23, 50, 1, tzinfo=UTC)
+    # 10 raw entries include 2 trailing empty hours on day 7 that are trimmed.
+    assert len(forecast.hours) == 8
+    assert [h.time for h in forecast.hours] == sorted(h.time for h in forecast.hours)
+
+    first = forecast.hours[0]
+    assert first == HourlyForecastPoint(
+        time=datetime(2026, 12, 15, 23, 0, tzinfo=UTC),
+        temperature=30.4,
+        apparent_temperature=32.7,
+        dew_point=20.2,
+        humidity=55,
+        wind_speed=7.6,
+        wind_gust=14.8,
+        wind_direction="NNW",
+        wind_bearing=329.8,
+        rain_chance=2,
+        rain_amount_min=None,
+        rain_amount_max=0.0,
+        uv_index=8.1,
+        icon_descriptor="mostly_sunny",
+        is_night=False,
+    )
+
+    # 00:00Z moves into [00:00Z, 03:00Z) bucket and cleans float32 temp noise.
+    second = forecast.hours[1]
+    assert second.time == datetime(2026, 12, 16, 0, 0, tzinfo=UTC)
+    assert second.temperature == 32.1
+    assert second.humidity == 50
+    assert second.icon_descriptor == "shower"
+    assert second.rain_chance == 16
+    assert second.rain_amount_min is None
+    assert second.rain_amount_max == 0.0
+
+    # 03:00Z matches rainy 3-hourly bucket (25% exceedance).
+    third = forecast.hours[2]
+    assert third.rain_chance == 34
+    assert third.rain_amount_min is None
+    assert third.rain_amount_max == 0.6
+    assert third.icon_descriptor == "shower"
+
+    # Sunset transition on 2026-12-16 (sunset 08:39:34Z).
+    assert forecast.hours[3].time == datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
+    assert forecast.hours[3].uv_index == 0.1
+    assert forecast.hours[3].is_night is False
+    assert forecast.hours[4].time == datetime(2026, 12, 16, 9, 0, tzinfo=UTC)
+    assert forecast.hours[4].uv_index == 0.0
+    assert forecast.hours[4].is_night is True
+
+    # Sunrise transition on 2026-12-17 (sunrise 18:47:36Z).
+    assert forecast.hours[5].wind_bearing == 189.4
+    assert forecast.hours[5].wind_direction == "S"
+    assert forecast.hours[5].is_night is True
+    assert forecast.hours[6].dew_point == 21.3
+    assert forecast.hours[6].is_night is False
+
+    # Day 7 populated hour matches day 6's [12:00Z, 15:00Z) bucket; UV absent.
+    last = forecast.hours[7]
+    assert last.time == datetime(2026, 12, 22, 14, 0, tzinfo=UTC)
+    assert last.temperature == 22.2
+    assert last.uv_index is None
+    assert last.icon_descriptor == "mostly_sunny"
+    assert last.is_night is True
+
+
+def test_parse_hourly_forecast_168h_order_and_trimming() -> None:
+    base = datetime(2026, 12, 16, 0, 0, tzinfo=UTC)
+    later_hours = [
+        {
+            "time_utc": (base + timedelta(hours=i)).isoformat(),
+            "atm": {"surf_air": {"temp_cel": 20.0}},
+        }
+        for i in range(84, 168)
+    ] + [
+        {
+            "time_utc": (base + timedelta(hours=i)).isoformat(),
+            "atm": {"surf_air": {"wind": {}, "radiation": {}}},
+        }
+        for i in range(168, 172)
+    ]
+    earlier_hours = [
+        {
+            "time_utc": (base + timedelta(hours=i)).isoformat(),
+            "atm": {"surf_air": {"temp_cel": 25.0} if i != 10 else {}},
+        }
+        for i in range(84)
+    ]
+    # Day groups intentionally out of order.
+    forecast = parse_hourly_forecast(
+        {
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": [{"1hourly": later_hours}, {"1hourly": earlier_hours}],
+        }
+    )
+    assert len(forecast.hours) == 168
+    assert forecast.hours[0].time == base
+    assert forecast.hours[-1].time == base + timedelta(hours=167)
+    # Mid-series empty hour is kept while trailing empty hours are trimmed.
+    assert forecast.hours[10].temperature is None
+
+    # All-empty forecast trims cleanly to empty tuple.
+    empty = parse_hourly_forecast(
+        {
+            "fcst": [
+                {
+                    "1hourly": [
+                        {
+                            "time_utc": "2026-12-16T00:00:00Z",
+                            "atm": {"surf_air": {"wind": {}, "radiation": {}}},
+                        }
+                    ]
+                }
+            ]
+        }
+    )
+    assert empty.hours == ()
+
+
+def test_parse_hourly_forecast_3hourly_buckets_and_icons() -> None:
+    hourly = {
+        "meta": {"local_timezone": "Australia/Brisbane"},
+        "fcst": [
+            {
+                "1hourly": [
+                    {
+                        "time_utc": "2026-12-16T00:00:00Z",
+                        "atm": {"surf_air": {"temp_cel": 20.0}},
+                    },
+                    {
+                        "time_utc": "2026-12-16T03:00:00Z",
+                        "atm": {"surf_air": {"temp_cel": 21.0}},
+                    },
+                    {
+                        "time_utc": "2026-12-16T06:00:00Z",
+                        "atm": {"surf_air": {"temp_cel": 22.0}},
+                    },
+                    {
+                        "time_utc": "2026-12-16T09:00:00Z",
+                        "atm": {"surf_air": {"temp_cel": 23.0}},
+                    },
+                    {
+                        "time_utc": "2026-12-16T12:00:00Z",
+                        "atm": {"surf_air": {"temp_cel": 24.0}},
+                    },
+                ]
+            }
+        ],
+    }
+    three_hourly = {
+        "fcst": [
+            "not-a-dict",
+            {"3hourly": "not-a-list"},
+            {
+                "3hourly": [
+                    "not-a-dict",
+                    {"start_time_utc": None, "end_time_utc": "2026-12-16T03:00:00Z"},
+                    {
+                        "start_time_utc": "2026-12-16T00:00:00",  # naive ignored
+                        "end_time_utc": "2026-12-16T03:00:00Z",
+                    },
+                    {
+                        "start_time_utc": "2026-12-16T03:00:00Z",  # start >= end
+                        "end_time_utc": "2026-12-16T03:00:00Z",
+                    },
+                    {
+                        "start_time_utc": "2026-12-16T03:00:00Z",
+                        "end_time_utc": "2026-12-16T06:00:00Z",
+                        "atm": {
+                            "surf_air": {
+                                "weather": {"icon_code": 8},
+                                "precip": {
+                                    "precip_any_probability_percent": 44.6,
+                                    "exceeding_25percentchance_total_mm": 1.240001,
+                                },
+                            }
+                        },
+                    },
+                    {
+                        "start_time_utc": "2026-12-16T06:00:00Z",
+                        "end_time_utc": "2026-12-16T09:00:00Z",
+                        "atm": {"surf_air": {"weather": {"icon_code": 18}}},
+                    },
+                    {
+                        "start_time_utc": "2026-12-16T09:00:00Z",
+                        "end_time_utc": "2026-12-16T12:00:00Z",
+                        "atm": {"surf_air": {"weather": {"icon_code": 19}}},
+                    },
+                ]
+            },
+        ]
+    }
+    forecast = parse_hourly_forecast(hourly, three_hourly)
+    # 00:00Z precedes the first valid 3-hourly bucket -> no bucket fields.
+    assert forecast.hours[0].icon_descriptor is None
+    assert forecast.hours[0].rain_chance is None
+    assert forecast.hours[0].rain_amount_max is None
+    # 03:00Z -> icon 8 ("light_rain"), rounded chance and 25% exceedance.
+    assert forecast.hours[1].icon_descriptor == "light_rain"
+    assert forecast.hours[1].rain_chance == 45
+    assert forecast.hours[1].rain_amount_min is None
+    assert forecast.hours[1].rain_amount_max == 1.2
+    # 06:00Z -> icon 18 ("heavy_shower"), 09:00Z -> icon 19 ("cyclone").
+    assert forecast.hours[2].icon_descriptor == "heavy_shower"
+    assert forecast.hours[3].icon_descriptor == "cyclone"
+    # 12:00Z is at exclusive end_time_utc of last bucket -> no match.
+    assert forecast.hours[4].icon_descriptor is None
+
+
+def test_parse_hourly_forecast_is_night_edge_cases() -> None:
+    sunrise = datetime(2026, 10, 4, 19, 26, tzinfo=UTC)
+    sunset = datetime(2026, 10, 5, 8, 1, tzinfo=UTC)
+    # Australia/Sydney switches to AEDT (UTC+11) on 2026-10-04.
+    astro = AstroForecast(
+        timezone="Australia/Sydney",
+        days={
+            date(2026, 10, 5): AstroDay(
+                date=date(2026, 10, 5), sunrise=sunrise, sunset=sunset
+            ),
+            date(2026, 10, 6): AstroDay(
+                date=date(2026, 10, 6), sunrise=None, sunset=sunset
+            ),
+            date(2026, 10, 7): AstroDay(
+                date=date(2026, 10, 7),
+                sunrise=datetime(2026, 10, 7, 8, 0, tzinfo=UTC),
+                sunset=datetime(2026, 10, 7, 7, 0, tzinfo=UTC),  # inverted
+            ),
+            date(2026, 10, 8): AstroDay(
+                date=date(2026, 10, 8),
+                sunrise=datetime.fromisoformat("2026-10-07T19:20:00"),  # naive
+                sunset=datetime(2026, 10, 8, 8, 5, tzinfo=UTC),
+            ),
+            date(2026, 10, 9): AstroDay(
+                date=date(2026, 10, 9),
+                sunrise=sunrise,  # wrong local date (2026-10-05 != 2026-10-09)
+                sunset=sunset,
+            ),
+        },
+    )
+    hourly = {
+        "meta": {"local_timezone": "Mars/Olympus"},  # falls back to fallback_timezone
+        "fcst": [
+            {
+                "1hourly": [
+                    {
+                        "time_utc": "2026-10-04T19:26:00Z",  # exact sunrise -> False
+                        "atm": {"surf_air": {"temp_cel": 18.0}},
+                    },
+                    {
+                        "time_utc": "2026-10-05T08:01:00Z",  # exact sunset -> True
+                        "atm": {"surf_air": {"temp_cel": 21.0}},
+                    },
+                    {
+                        "time_utc": "2026-10-06T00:00:00Z",  # missing sunrise -> None
+                        "atm": {"surf_air": {"temp_cel": 20.0}},
+                    },
+                    {
+                        "time_utc": "2026-10-07T00:00:00Z",  # sunrise >= sunset -> None
+                        "atm": {"surf_air": {"temp_cel": 20.0}},
+                    },
+                    {
+                        "time_utc": "2026-10-08T00:00:00Z",  # naive sunrise -> None
+                        "atm": {"surf_air": {"temp_cel": 20.0}},
+                    },
+                    {
+                        "time_utc": "2026-10-09T00:00:00Z",  # mismatched date -> None
+                        "atm": {"surf_air": {"temp_cel": 20.0}},
+                    },
+                    {
+                        "time_utc": "2026-10-10T00:00:00Z",  # missing date -> None
+                        "atm": {"surf_air": {"temp_cel": 20.0}},
+                    },
+                ]
+            }
+        ],
+    }
+    forecast = parse_hourly_forecast(
+        hourly, astro=astro, fallback_timezone="Australia/Sydney"
+    )
+    assert [h.is_night for h in forecast.hours] == [
+        False,
+        True,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]
+
+    # When no valid timezone is available anywhere, is_night remains None.
+    no_tz = parse_hourly_forecast(
+        {
+            "meta": {"local_timezone": "Invalid/Zone"},
+            "fcst": [
+                {
+                    "1hourly": [
+                        {
+                            "time_utc": "2026-10-05T00:00:00Z",
+                            "atm": {"surf_air": {"temp_cel": 20.0}},
+                        }
+                    ]
+                }
+            ],
+        },
+        astro=AstroForecast(timezone=None, days=astro.days),
+    )
+    assert no_tz.hours[0].is_night is None
+
+
+def test_parse_hourly_forecast_skips_invalid_entries() -> None:
+    forecast = parse_hourly_forecast(
+        {
+            "fcst": [
+                "not-a-dict",
+                {"1hourly": "not-a-list"},
+                {
+                    "1hourly": [
+                        "not-a-dict",
+                        {"time_utc": None},
+                        {"time_utc": "2026-12-16T00:00:00"},  # naive ignored
+                        {
+                            "time_utc": "2026-12-16T00:00:00Z",
+                            "atm": {"surf_air": {"temp_cel": 25.0, "wind": None}},
+                        },
+                    ]
+                },
+            ]
+        }
+    )
+    assert len(forecast.hours) == 1
+    assert forecast.hours[0].wind_speed is None
+    assert forecast.hours[0].wind_bearing is None
+    assert forecast.hours[0].wind_direction is None
+
+
+@pytest.mark.parametrize(
+    ("hourly", "three_hourly"),
+    [
+        ({}, None),
+        ({"fcst": None}, None),
+        ({"fcst": {}}, None),
+        ({"fcst": []}, {}),
+        ({"fcst": []}, {"fcst": "not-a-list"}),
+    ],
+)
+def test_parse_hourly_forecast_malformed(
+    hourly: dict[str, object], three_hourly: dict[str, object] | None
+) -> None:
+    with pytest.raises(BomParseError):
+        parse_hourly_forecast(hourly, three_hourly)
