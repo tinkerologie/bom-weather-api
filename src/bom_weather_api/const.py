@@ -16,9 +16,6 @@ FTP_LOCATIONS_PATH: Final = "/anon/home/adfd/spatial/IDM00013.dbf"
 # and daily forecast extras).
 API_BASE_URL: Final = "https://api.bom.gov.au/apikey/v1"
 
-# Undocumented JSON API that backs the BoM app (legacy; removed after migration).
-LEGACY_BASE_URL: Final = "https://api.weather.bom.gov.au/v1"
-
 DEFAULT_TIMEOUT: Final = 30.0
 DEFAULT_USER_AGENT: Final = f"bom-weather-api/{__version__}"
 
@@ -49,8 +46,7 @@ PRECIS_PRODUCTS: Final[dict[str, str]] = {
     "NT": "IDD10207",
 }
 
-# Official icon codes used by the BoM, mapped to the descriptor names used by
-# the BoM app API.
+# Official icon codes used by the BoM, mapped to canonical descriptor names.
 ICON_DESCRIPTORS: Final[dict[int, str]] = {
     1: "sunny",
     2: "clear",

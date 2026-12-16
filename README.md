@@ -35,7 +35,7 @@ and works in any asyncio application.
 - **Async throughout**: built on `aiohttp` and `aioftp`, and accepts your own `aiohttp.ClientSession`.
 - **Fully typed**: frozen dataclass models, ships `py.typed`, and passes `mypy --strict`.
 - **Tolerates missing data**: BoM regularly omits values, such as today's minimum temperature after the morning or today's icon late in the evening. Every field is optional, and a missing value is `None` rather than an exception.
-- **Built on official feeds**: forecasts and observations come from BoM's sanctioned anonymous FTP products.
+- **Built on official feeds**: Forecast Locations, Observation Stations, observations and base Précis Forecasts come from BoM's sanctioned anonymous FTP products; hourly forecasts (~168 hours), Weather Warnings and daily Forecast Extras come from `api.bom.gov.au/apikey/v1`.
 - **Location helpers**: find the nearest forecast towns and observation stations to any coordinate.
 - **Predictable errors**: a single exception hierarchy; transport exceptions never leak.
 - **Tested**: 100% line and branch coverage against real BoM responses, on Python 3.12, 3.13, 3.14 and 3.15.
@@ -110,12 +110,15 @@ async with aiohttp.ClientSession() as session:
 
 | Data | Source |
 |---|---|
-| Forecast towns, daily town (précis) forecasts, station observations | BoM's official [anonymous FTP data feeds](https://www.bom.gov.au/catalogue/data-feeds.shtml) on `ftp.bom.gov.au` |
-| Hourly forecasts, warnings, and the extended text, UV, fire danger and sun times in the daily forecast | The undocumented JSON API behind the BoM app (`api.weather.bom.gov.au`) |
+| Forecast Locations, Observation Stations, observations, base Précis Forecasts | BoM's official [anonymous FTP data feeds](https://www.bom.gov.au/catalogue/data-feeds.shtml) on `ftp.bom.gov.au` |
+| Hourly forecasts (~168 hours), Weather Warnings (and warning messages), and daily Forecast Extras (extended text, UV, fire danger, sunrise/sunset) | BoM's JSON API (`https://api.bom.gov.au/apikey/v1`) |
 
-The FTP products are free to access for non-commercial use. The app API is not
-a public BoM service and may change without notice. If its daily extras are
-unavailable, `get_daily_forecast` still returns the FTP forecast without them.
+The FTP products are free to access for non-commercial use. `api.bom.gov.au/apikey/v1`
+is not a documented public BoM service and may change without notice. Each daily
+Forecast Extras source (grid UV, forecast texts, and astronomy) degrades
+independently on failure, so `get_daily_forecast` always returns the
+authoritative FTP Précis Forecast even if extras are unavailable.
+`DailyForecast.now` is `None` because `apikey/v1` does not provide it.
 
 ## API reference
 
@@ -128,19 +131,20 @@ BomClient(
     transport: FileTransport | None = None,  # defaults to FtpTransport()
     timeout: float = 30.0,
     user_agent: str = DEFAULT_USER_AGENT,
+    api_base_url: str = API_BASE_URL,
 )
 ```
 
 | Method | Returns | Description |
 |---|---|---|
-| `get_forecast_locations()` | `list[ForecastLocation]` | Every town BoM issues a forecast for (about 680) |
-| `get_stations(state)` | `list[Station]` | Observation stations in a state: `NSW`, `VIC`, `QLD`, `SA`, `WA`, `TAS` or `NT` (ACT stations are in `NSW`) |
+| `get_forecast_locations()` | `list[ForecastLocation]` | Every Forecast Location BoM issues a précis forecast for (about 680) |
+| `get_stations(state)` | `list[Station]` | Observation Stations in a state: `NSW`, `VIC`, `QLD`, `SA`, `WA`, `TAS` or `NT` (ACT stations are in `NSW`) |
 | `get_observation(state, station_id)` | `Observation` | Latest observation from a station |
-| `get_daily_forecast(location, *, extras=True)` | `DailyForecast` | 7-day town forecast; `extras` adds extended text, UV, fire danger and sun times |
-| `get_hourly_forecast(coordinate)` | `HourlyForecast` | Hourly forecast for about the next 72 hours |
-| `get_warnings(coordinate, *, details=False)` | `list[WeatherWarning]` | Current warnings, excluding cancellations; `details` adds each warning's full message |
-| `get_warning(warning_id)` | `WarningDetails` | The full plain-text message of a warning |
-| `BomClient.nearest(coordinate, items, *, limit=None)` | `list[tuple[item, float]]` | Towns or stations sorted by distance in km |
+| `get_daily_forecast(location, *, extras=True)` | `DailyForecast` | 7-day Précis Forecast; `extras` merges extended text, UV, fire danger and sun times |
+| `get_hourly_forecast(coordinate)` | `HourlyForecast` | Hourly forecast for up to ~168 hours (7 days) |
+| `get_warnings(coordinate, *, details=False)` | `list[WeatherWarning]` | Active Weather Warnings, excluding cancellations; `details` adds each warning's full plain-text message |
+| `get_warning(warning_id)` | `WarningDetails` | The full plain-text message of a Weather Warning |
+| `BomClient.nearest(coordinate, items, *, limit=None)` | `list[tuple[item, float]]` | Forecast Locations or Observation Stations sorted by distance in km |
 
 `BomClient` is an async context manager; `close()` releases a session the client created itself.
 
@@ -156,7 +160,7 @@ All models are frozen dataclasses exported from `bom_weather_api`.
 | `Observation` | `temperature`, `apparent_temperature`, `dew_point`, `humidity`, `pressure`, `wind_speed`, `wind_direction`, `wind_gust`, `rain_since_9am`, `observed_at`, … |
 | `DailyForecast` | `issued_at`, `next_issue_at`, `days`, `now` |
 | `DailyForecastDay` | `date`, `temp_max`, `temp_min`, `short_text`, `extended_text`, `rain_chance`, `rain_amount_range`, `uv_index`, `fire_danger`, `sunrise`, `sunset`, … |
-| `HourlyForecast` / `HourlyForecastPoint` | `time`, `temperature`, `humidity`, `wind_speed`, `wind_direction`, `rain_chance`, `uv_index`, `is_night`, … |
+| `HourlyForecast` / `HourlyForecastPoint` | `time`, `temperature`, `humidity`, `wind_speed`, `wind_direction`, `wind_bearing`, `rain_chance`, `uv_index`, `is_night`, … |
 | `WeatherWarning` / `WarningDetails` | `id`, `type`, `title`, `phase`, `issued_at`, `expires_at`, `message` |
 
 Units are metric: °C, km/h, hPa, mm and km. Times are timezone-aware `datetime` objects.
@@ -190,10 +194,9 @@ except BomError:
 
 ## Responsible use
 
-- The client identifies itself with an honest User-Agent. Please keep one that identifies your application.
-- Poll no more often than the data changes: observations update every 10 minutes, and town forecasts a few times a day.
-- This library does not use the bom.gov.au website API (`api.bom.gov.au`), which blocks automated clients.
-- The BoM FTP products are free for non-commercial use. For commercial use, see BoM's [data services](https://www.bom.gov.au/resources/data-services).
+- The client identifies itself with an honest non-browser User-Agent (`bom-weather-api/{version}`) and `Accept: application/json`. Never impersonate a browser or send spoofed `Origin`/`Referer` headers (and avoid URLs or `+` in custom User-Agent strings).
+- Poll no more often than the data changes: observations update every 10 minutes, and town forecasts a few times a day. `BomClient` caches Forecast Grid Cell / Place Hierarchy lookups in memory for 24 hours and astronomical forecasts for 15 minutes to minimise redundant requests.
+- Core observations and base Précis Forecasts stay on BoM's official anonymous FTP feeds, which are free for non-commercial use. For commercial use, see BoM's [data services](https://www.bom.gov.au/resources/data-services).
 
 ## Development
 
@@ -207,9 +210,10 @@ uv run ruff format . && uv run ruff check . && uv run mypy  # format, lint, type
 uvx bandit --recursive src                                  # security scan
 ```
 
-Test fixtures in `tests/fixtures/` are real BoM responses captured on
-2026-10-28. Releases are published to PyPI from GitHub releases using trusted
-publishing; see [CHANGELOG.md](CHANGELOG.md) for the release history.
+Test fixtures in `tests/fixtures/` are trimmed real BoM responses (FTP products
+captured on 2026-10-28 and `apikey/v1` responses captured on 2026-12-15/16).
+Releases are published to PyPI from GitHub releases using trusted publishing;
+see [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 ## Licence and attribution
 

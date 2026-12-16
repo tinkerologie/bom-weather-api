@@ -8,15 +8,15 @@ integration. Python 3.12+, `src/` layout, hatchling, uv.
 
 - `src/bom_weather_api/client.py`: `BomClient`, the only public entry point for I/O
 - `ftp.py`: `FtpTransport` (aioftp) and the `FileTransport` protocol used to inject fakes in tests
-- `parsers.py`: pure, synchronous parsers (DBF, précis XML, observation XML, app API JSON). XML is parsed with `defusedxml`.
+- `parsers.py`: pure, synchronous parsers (DBF, précis XML, observation XML, `apikey/v1` JSON). XML is parsed with `defusedxml`.
 - `models.py`: frozen, slotted dataclasses. Every field except identifiers is optional.
-- `tests/fixtures/`: real BoM responses captured on 2026-10-28 (trimmed)
+- `tests/fixtures/`: real BoM FTP responses captured on 2026-10-28 and `apikey/v1` responses captured on 2026-12-15/16 (trimmed)
 
 ## Rules
 
 - Never raise on missing or `null` values; return `None`. Raise `BomParseError` only when a response has the wrong shape.
 - Map transport errors to the `BomError` hierarchy; never leak `aiohttp` or `aioftp` exceptions.
-- Never use `api.bom.gov.au` (the bom.gov.au website API) or impersonate a browser. Send the honest default User-Agent.
+- Follow ADR-0001 (Hybrid FTP + `https://api.bom.gov.au/apikey/v1`): keep Forecast Locations, Observation Stations, observations, and base Précis Forecasts on official anonymous FTP; use `api.bom.gov.au/apikey/v1` for hourly forecasts, Weather Warnings, and daily Forecast Extras. Send the honest `bom-weather-api/{version}` User-Agent (no URLs or `+`) and never impersonate a browser or send spoofed `Origin`/`Referer` headers.
 - Keep the public API exported from `__init__.py` and typed (`mypy --strict` must pass).
 - Coverage must stay at 100% (enforced by `fail_under = 100`).
 

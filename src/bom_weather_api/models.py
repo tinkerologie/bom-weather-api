@@ -121,7 +121,7 @@ class Coordinate:
 
     @property
     def geohash(self) -> str:
-        """Return the 6-character geohash used by the BoM app API."""
+        """Return the 6-character geohash for this coordinate."""
         return geohash_encode(self.latitude, self.longitude, 6)
 
     def distance_to(self, other: Coordinate) -> float:
@@ -255,7 +255,7 @@ class DailyForecastDay:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NowForecast:
-    """The "now and later" temperatures shown at the top of the BoM app."""
+    """The "now and later" temperatures (not populated by ``apikey/v1``)."""
 
     is_night: bool | None = None
     now_label: str | None = None

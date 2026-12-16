@@ -1,4 +1,4 @@
-"""Geohash encoding, used to address locations in the BoM app API."""
+"""Geohash encoding for WGS84 coordinates."""
 
 from __future__ import annotations
 

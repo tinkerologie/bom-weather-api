@@ -6,6 +6,60 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+### Changed
+
+- Migrated hourly forecasts, Weather Warnings (and warning details), and daily
+  Forecast Extras (extended text, UV index/category/protection window, fire
+  danger rating, sunrise/sunset) from the discontinued
+  `api.weather.bom.gov.au/v1` endpoint to `https://api.bom.gov.au/apikey/v1`,
+  keeping Forecast Locations, Observation Stations, observations, and base
+  Précis Forecasts on BoM's official anonymous FTP feeds (ADR-0001).
+- Updated `DEFAULT_USER_AGENT` to `bom-weather-api/{version}` (honest
+  non-browser User-Agent without a repository URL) and sent
+  `Accept: application/json` without spoofed `Origin`/`Referer` headers.
+- Expanded `get_hourly_forecast` to up to ~168 hours (7 days) by merging
+  1-hourly atmospheric values, 3-hourly icons and rainfall chance/maximum
+  amount (`rain_amount_min` is `None`), and astronomical day/night status,
+  with trailing empty hours trimmed.
+- `get_daily_forecast(extras=True)` now fetches daily UV, forecast texts, and
+  astronomy concurrently and degrades each source independently on `BomError`,
+  matching calendar dates via IANA timezones (`ZoneInfo`) while keeping the FTP
+  Précis Forecast authoritative; `DailyForecast.now` is returned as `None`.
+- Mapped HTTP 404 responses to `BomNotFoundError` only when the response has a
+  JSON content type; non-JSON/HTML 404 responses (such as WAF blocks) raise
+  `BomResponseError(status=404)`. Disabled unexpected redirects and bounded
+  API response sizes.
+- Updated Weather Warnings to query `/warnings/list` by coordinate truncated
+  toward zero to two decimal places, map 3-letter BoM warning type codes to
+  canonical snake_case names (passing unknown codes through verbatim), handle
+  partial district cancellations accurately (`["SEV", "CAN"]` remains active),
+  and derive `group_type` (`major`/`minor`) from active severity codes.
+- Upgraded `strip_html` to use Python's stdlib `html.parser` (stripping
+  `<script>`, `<style>`, and `<svg>` blocks) and assemble
+  `WarningDetails.message` from deduplicated non-cancelled summary and
+  situation sections (falling back to advice/instruction).
+
+### Added
+
+- `BomClient(..., api_base_url=...)` and `const.API_BASE_URL`
+  (`https://api.bom.gov.au/apikey/v1`).
+- Lazy in-memory monotonic TTL caches on `BomClient` for Forecast Grid Cell /
+  Place Hierarchy resolution (24 hours, with direct `b{aac}` lookup and
+  coordinate search fallback) and astronomical forecasts (15 minutes).
+- `HourlyForecastPoint.wind_bearing` preserving exact numeric wind bearing from
+  the grid API (falling back to compass-derived bearing when absent).
+- Pure parsers in `bom_weather_api.parsers`: `merge_daily_extras`,
+  `parse_hourly_forecast`, `parse_warnings`, `parse_warning_details`,
+  `parse_place_details`, `parse_place_search`, and `parse_astro`.
+
+### Removed
+
+- Removed dead legacy `api.weather.bom.gov.au/v1` scaffolding:
+  `const.LEGACY_BASE_URL`, `BomClient(..., legacy_base_url=...)`, internal
+  `_legacy` transport helper, and `*_legacy_*` parsers.
+
 ## [0.2.0] - 2026-10-28
 
 ### Added
