@@ -1,4 +1,4 @@
-"""Parsers for BoM FTP products and BoM app API responses.
+"""Parsers for BoM FTP products and ``api.bom.gov.au/apikey/v1`` JSON responses.
 
 The parsers are synchronous and side-effect free; ``BomClient`` runs the XML
 and DBF parsers in a worker thread.
@@ -6,15 +6,23 @@ and DBF parsers in a worker thread.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from dataclasses import replace
-from datetime import datetime, timedelta
+from bisect import bisect_right
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+import math
 import re
 import struct
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from defusedxml import ElementTree
 
+from .const import (
+    WARNING_MAJOR_SEVERITIES,
+    WARNING_MINOR_SEVERITIES,
+    WARNING_TYPES,
+)
 from .exceptions import BomParseError
 from .models import (
     Coordinate,
@@ -23,11 +31,12 @@ from .models import (
     ForecastLocation,
     HourlyForecast,
     HourlyForecastPoint,
-    NowForecast,
     Observation,
     Station,
     WarningDetails,
     WeatherWarning,
+    bearing_to_compass,
+    icon_descriptor,
     strip_html,
 )
 
@@ -48,7 +57,7 @@ def _float(value: Any, ndigits: int | None = None) -> float | None:
             value = float(value)
         except ValueError:
             return None
-    if not isinstance(value, int | float) or value != value:  # noqa: PLR0124 (NaN)
+    if not isinstance(value, int | float) or not math.isfinite(value):
         return None
     return round(float(value), ndigits) if ndigits is not None else float(value)
 
@@ -320,143 +329,593 @@ def _observation(station: Element, station_id: str) -> Observation:
     )
 
 
-# --- BoM app API (JSON) ------------------------------------------------------
+# --- BoM apikey/v1 daily Forecast Extras (JSON) ------------------------------
 
 
-def _local_date_key(value: datetime, offset: timedelta | None) -> Any:
-    # BoM app API dates are local midnight expressed in UTC. Shift to local noon
-    # first so a daylight-saving change can never move the date.
-    local = value + (offset or timedelta()) + timedelta(hours=12)
-    return local.date()
+_EXTENDED_TEXT_KEYS: Final[tuple[str, ...]] = (
+    "locality_text",
+    "metropolitan_text",
+    "public_district_text",
+    "coast_text",
+    "region_text",
+)
+_FIRE_RATING_KEYS: Final[tuple[str, ...]] = (
+    "fire_district_code",
+    "public_district_code",
+)
+_FIRE_TEXT_KEYS: Final[tuple[str, ...]] = (
+    "locality_text",
+    "metropolitan_text",
+    "public_district_text",
+    "region_text",
+)
 
 
-def _uv_category(value: Any) -> str | None:
-    category = _str(value)
-    if category is None:
+def _first_str(mapping: Any, keys: tuple[str, ...]) -> str | None:
+    if not isinstance(mapping, Mapping):
         return None
-    return {"veryhigh": "very_high", "very high": "very_high"}.get(
-        category.lower(), category.lower()
+    for key in keys:
+        if (value := _str(mapping.get(key))) is not None:
+            return value
+    return None
+
+
+def _uv_index(value: Any) -> float | None:
+    uv = _float(value, 1)
+    return uv if uv is not None and uv >= 0 else None
+
+
+def _uv_category_from_index(uv_index: float | None) -> str | None:
+    if uv_index is None:
+        return None
+    rounded = round(uv_index)
+    if rounded < 3:
+        return "low"
+    if rounded < 6:
+        return "moderate"
+    if rounded < 8:
+        return "high"
+    if rounded < 11:
+        return "very_high"
+    return "extreme"
+
+
+def _daily_entries_by_date(
+    data: Mapping[str, Any],
+    *,
+    label: str,
+    fallback_timezone: str | None,
+) -> dict[date, Mapping[str, Any]]:
+    daily = _get(data, "fcst", "daily")
+    if not isinstance(daily, list):
+        raise BomParseError(f"{label} response has no daily forecast list")
+    tz = _zoneinfo(_str(_get(data, "meta", "local_timezone"))) or _zoneinfo(
+        _str(fallback_timezone)
+    )
+    if tz is None:
+        return {}
+    by_date: dict[date, Mapping[str, Any]] = {}
+    for entry in daily:
+        if not isinstance(entry, Mapping):
+            continue
+        date_utc = _datetime(entry.get("date_utc"))
+        if date_utc is None or date_utc.tzinfo is None:
+            continue
+        by_date[date_utc.astimezone(tz).date()] = entry
+    return by_date
+
+
+def merge_daily_extras(
+    forecast: DailyForecast,
+    *,
+    daily: Mapping[str, Any] | None = None,
+    texts: Mapping[str, Any] | None = None,
+    astro: AstroForecast | None = None,
+    timezone: str | None = None,
+) -> DailyForecast:
+    """Merge ``apikey/v1`` daily UV, texts, and astro onto a Précis Forecast."""
+    daily_by_date = (
+        _daily_entries_by_date(
+            daily, label="Daily forecast", fallback_timezone=timezone
+        )
+        if daily is not None
+        else {}
+    )
+    texts_by_date = (
+        _daily_entries_by_date(
+            texts, label="Forecast texts", fallback_timezone=timezone
+        )
+        if texts is not None
+        else {}
+    )
+    astro_by_date = astro.days if astro is not None else {}
+
+    days: list[DailyForecastDay] = []
+    for day in forecast.days:
+        updates: dict[str, Any] = {}
+        if (daily_entry := daily_by_date.get(day.date)) is not None:
+            radiation = _get(daily_entry, "atm", "surf_air", "radiation")
+            uv_index = _uv_index(_get(radiation, "uv_clear_sky_max_code"))
+            updates.update(
+                uv_index=uv_index,
+                uv_category=_uv_category_from_index(uv_index),
+                uv_start=_datetime(_get(radiation, "uv_period_start")),
+                uv_end=_datetime(_get(radiation, "uv_period_end")),
+            )
+        if (texts_entry := texts_by_date.get(day.date)) is not None:
+            weather = _get(texts_entry, "atm", "surf_air", "weather")
+            fire_danger = _get(texts_entry, "terr", "surf_land", "fire_danger")
+            updates.update(
+                extended_text=_first_str(weather, _EXTENDED_TEXT_KEYS),
+                fire_danger=(
+                    _first_str(_get(fire_danger, "rating"), _FIRE_RATING_KEYS)
+                    or _first_str(fire_danger, _FIRE_TEXT_KEYS)
+                ),
+            )
+        if (astro_day := astro_by_date.get(day.date)) is not None:
+            updates.update(sunrise=astro_day.sunrise, sunset=astro_day.sunset)
+        days.append(replace(day, **updates) if updates else day)
+    return replace(forecast, days=tuple(days), now=None)
+
+
+# --- BoM apikey/v1 place, grid and astronomical parsers ----------------------
+
+# Valid forecast-related Place Hierarchy keys for /forecasts/texts.
+# Excludes flood_watch_area, tidal_location, tsunami_warn, and coast_warn.
+_FORECAST_HIERARCHY_KEYS: Final[tuple[str, ...]] = (
+    "precis_fcst",
+    "locality_fcst",
+    "metropolitan",
+    "public_district",
+    "fire_district",
+    "coast",
+    "marine_coast",
+    "region",
+)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ForecastGridCell:
+    """Resolved Forecast Grid Cell, IANA timezone, and Place Hierarchy AACs."""
+
+    x: int
+    y: int
+    timezone: str
+    hierarchy_aacs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AstroDay:
+    """Sunrise and sunset instants (UTC) for a single local calendar date."""
+
+    date: date
+    sunrise: datetime | None = None
+    sunset: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AstroForecast:
+    """Astronomical forecast indexed by local calendar date."""
+
+    timezone: str | None
+    days: Mapping[date, AstroDay]
+
+
+def _zoneinfo(name: str | None) -> ZoneInfo | None:
+    if name is None:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _grid_coord(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _extract_grid_xy(source: Any) -> tuple[int | None, int | None]:
+    return (
+        _grid_coord(_get(source, "gridcells", "forecast", "x")),
+        _grid_coord(_get(source, "gridcells", "forecast", "y")),
     )
 
 
-def merge_legacy_daily(
-    forecast: DailyForecast, data: Mapping[str, Any]
-) -> DailyForecast:
-    """Add extended text, UV, fire danger and sun times from the BoM app API."""
-    offset = forecast.days[0].start.utcoffset() if forecast.days else None
-    extras: dict[Any, Mapping[str, Any]] = {}
-    now: NowForecast | None = None
-    for item in data.get("data") or ():
-        if (
-            not isinstance(item, Mapping)
-            or (when := _datetime(item.get("date"))) is None
-        ):
-            continue
-        extras[_local_date_key(when, offset)] = item
-        if now is None and isinstance(item.get("now"), Mapping):
-            now_data = item["now"]
-            now = NowForecast(
-                is_night=now_data.get("is_night")
-                if isinstance(now_data.get("is_night"), bool)
-                else None,
-                now_label=_str(now_data.get("now_label")),
-                now_temp=_float(now_data.get("temp_now")),
-                later_label=_str(now_data.get("later_label")),
-                later_temp=_float(now_data.get("temp_later")),
-            )
+def _extract_hierarchy_aacs(hierarchy: Any) -> tuple[str, ...]:
+    if not isinstance(hierarchy, Mapping):
+        return ()
+    seen: dict[str, None] = {}
+    for key in _FORECAST_HIERARCHY_KEYS:
+        entry = hierarchy.get(key)
+        items = entry if isinstance(entry, list) else [entry]
+        for item in items:
+            if isinstance(item, Mapping) and (aac := _str(item.get("aac"))):
+                seen[aac] = None
+    return tuple(seen)
 
-    days = []
-    for day in forecast.days:
-        extra = extras.get(day.date)
-        if extra is None:
-            days.append(day)
-            continue
-        legacy_min = _float(_get(extra, "rain", "amount", "min"))
-        legacy_max = _float(_get(extra, "rain", "amount", "max"))
-        has_range = day.rain_amount_min is not None
-        days.append(
-            replace(
-                day,
-                rain_amount_min=day.rain_amount_min if has_range else legacy_min,
-                rain_amount_max=day.rain_amount_max if has_range else legacy_max,
-                extended_text=_str(extra.get("extended_text")),
-                uv_index=_float(_get(extra, "uv", "max_index")),
-                uv_category=_uv_category(_get(extra, "uv", "category")),
-                uv_start=_datetime(_get(extra, "uv", "start_time")),
-                uv_end=_datetime(_get(extra, "uv", "end_time")),
-                fire_danger=_str(extra.get("fire_danger")),
-                sunrise=_datetime(_get(extra, "astronomical", "sunrise_time")),
-                sunset=_datetime(_get(extra, "astronomical", "sunset_time")),
-            )
+
+def parse_place_details(data: Mapping[str, Any]) -> ForecastGridCell:
+    """Parse ``/locations/places/details/place/{id}`` into a ForecastGridCell."""
+    place = data.get("place")
+    if not isinstance(place, Mapping):
+        raise BomParseError("Place details response has no place")
+    x, y = _extract_grid_xy(place)
+    tz_name = _str(place.get("timezone"))
+    if x is None or y is None or tz_name is None:
+        raise BomParseError(
+            "Place details response has no forecast grid cell or timezone"
         )
-    return replace(forecast, days=tuple(days), now=now)
+    return ForecastGridCell(
+        x=x,
+        y=y,
+        timezone=tz_name,
+        hierarchy_aacs=_extract_hierarchy_aacs(place.get("location_hierarchy")),
+    )
 
 
-def parse_legacy_hourly(data: Mapping[str, Any]) -> HourlyForecast:
-    """Parse a BoM app API hourly forecast."""
+def parse_place_search(data: Mapping[str, Any]) -> ForecastGridCell:
+    """Parse ``/locations/places/search`` into a ForecastGridCell."""
+    coord_info = data.get("coordinate_information")
+    place = data.get("place")
+    x, y = _extract_grid_xy(coord_info)
+    if x is None or y is None:
+        x, y = _extract_grid_xy(place)
+    tz_name = _str(_get(coord_info, "timezone")) or _str(_get(place, "timezone"))
+    if x is None or y is None or tz_name is None:
+        raise BomParseError(
+            "Place search response has no forecast grid cell or timezone"
+        )
+    return ForecastGridCell(
+        x=x,
+        y=y,
+        timezone=tz_name,
+        hierarchy_aacs=_extract_hierarchy_aacs(_get(place, "location_hierarchy")),
+    )
+
+
+def parse_astro(
+    data: Mapping[str, Any], *, fallback_timezone: str | None = None
+) -> AstroForecast:
+    """Parse ``/forecasts/astro/{lon}/{lat}`` indexed by local calendar date."""
+    daily = _get(data, "fcst", "daily")
+    if not isinstance(daily, list):
+        raise BomParseError("Astro response has no daily forecast list")
+    tz_name = _str(_get(data, "meta", "local_timezone"))
+    tz = _zoneinfo(tz_name)
+    if tz is None:
+        tz_name = _str(fallback_timezone)
+        tz = _zoneinfo(tz_name)
+    if tz is None:
+        return AstroForecast(timezone=None, days={})
+
+    days: dict[date, AstroDay] = {}
+    for entry in daily:
+        if not isinstance(entry, Mapping):
+            continue
+        date_utc = _datetime(entry.get("date_utc"))
+        if date_utc is None or date_utc.tzinfo is None:
+            continue
+        local_date = date_utc.astimezone(tz).date()
+        days[local_date] = AstroDay(
+            date=local_date,
+            sunrise=_datetime(_get(entry, "astro", "sunrise_utc")),
+            sunset=_datetime(_get(entry, "astro", "sunset_utc")),
+        )
+    return AstroForecast(timezone=tz_name, days=days)
+
+
+# --- BoM apikey/v1 hourly forecast parser ------------------------------------
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ThreeHourlyBucket:
+    """Weather icon and precipitation summary for a 3-hour UTC interval."""
+
+    start: datetime
+    end: datetime
+    icon_descriptor: str | None
+    rain_chance: int | None
+    rain_amount_max: float | None
+
+
+def _mps_to_kmh(value: Any) -> float | None:
+    mps = _float(value)
+    return round(mps * 3.6, 1) if mps is not None else None
+
+
+def _resolve_tz(*names: Any) -> ZoneInfo | None:
+    for name in names:
+        if (tz := _zoneinfo(_str(name))) is not None:
+            return tz
+    return None
+
+
+def _parse_three_hourly_buckets(
+    data: Mapping[str, Any] | None,
+) -> tuple[list[datetime], list[_ThreeHourlyBucket]]:
+    if data is None:
+        return [], []
+    fcst = data.get("fcst")
+    if not isinstance(fcst, list):
+        raise BomParseError("3-hourly forecast response has no fcst list")
+    buckets: list[_ThreeHourlyBucket] = []
+    for day in fcst:
+        if not isinstance(day, Mapping):
+            continue
+        entries = day.get("3hourly")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            start = _datetime(entry.get("start_time_utc"))
+            end = _datetime(entry.get("end_time_utc"))
+            if (
+                start is None
+                or end is None
+                or start.tzinfo is None
+                or end.tzinfo is None
+                or start >= end
+            ):
+                continue
+            surf_air = _get(entry, "atm", "surf_air")
+            precip = _get(surf_air, "precip")
+            buckets.append(
+                _ThreeHourlyBucket(
+                    start=start,
+                    end=end,
+                    icon_descriptor=icon_descriptor(
+                        _int(_get(surf_air, "weather", "icon_code"))
+                    ),
+                    rain_chance=_int(_get(precip, "precip_any_probability_percent")),
+                    rain_amount_max=_float(
+                        _get(precip, "exceeding_25percentchance_total_mm"), 1
+                    ),
+                )
+            )
+    buckets.sort(key=lambda bucket: bucket.start)
+    return [bucket.start for bucket in buckets], buckets
+
+
+def _match_bucket(
+    when: datetime,
+    starts: list[datetime],
+    buckets: list[_ThreeHourlyBucket],
+) -> _ThreeHourlyBucket | None:
+    index = bisect_right(starts, when) - 1
+    if index >= 0 and when < buckets[index].end:
+        return buckets[index]
+    return None
+
+
+def _valid_sun_windows(
+    astro: AstroForecast | None,
+    tz: ZoneInfo | None,
+) -> dict[date, tuple[datetime, datetime]]:
+    if astro is None or tz is None:
+        return {}
+    windows: dict[date, tuple[datetime, datetime]] = {}
+    for local_date, day in astro.days.items():
+        if (
+            day.sunrise is not None
+            and day.sunset is not None
+            and day.sunrise.tzinfo is not None
+            and day.sunset.tzinfo is not None
+            and day.sunrise < day.sunset
+            and day.sunrise.astimezone(tz).date() == local_date
+            and day.sunset.astimezone(tz).date() == local_date
+        ):
+            windows[local_date] = (day.sunrise, day.sunset)
+    return windows
+
+
+def _is_night(
+    when: datetime,
+    sun_windows: Mapping[date, tuple[datetime, datetime]],
+    tz: ZoneInfo | None,
+) -> bool | None:
+    if tz is None or not sun_windows:
+        return None
+    window = sun_windows.get(when.astimezone(tz).date())
+    if window is None:
+        return None
+    sunrise, sunset = window
+    return when < sunrise or when >= sunset
+
+
+def _has_hourly_atmosphere(point: HourlyForecastPoint) -> bool:
+    return any(
+        value is not None
+        for value in (
+            point.temperature,
+            point.apparent_temperature,
+            point.dew_point,
+            point.humidity,
+            point.wind_speed,
+            point.wind_gust,
+            point.wind_bearing,
+            point.uv_index,
+        )
+    )
+
+
+def parse_hourly_forecast(
+    hourly_data: Mapping[str, Any],
+    three_hourly_data: Mapping[str, Any] | None = None,
+    astro: AstroForecast | None = None,
+    *,
+    fallback_timezone: str | None = None,
+) -> HourlyForecast:
+    """Parse ``/forecasts/1hourly/{x}/{y}`` merged with 3-hourly and astro data."""
+    fcst = hourly_data.get("fcst")
+    if not isinstance(fcst, list):
+        raise BomParseError("Hourly forecast response has no fcst list")
+
+    starts, buckets = _parse_three_hourly_buckets(three_hourly_data)
+    tz = _resolve_tz(
+        _get(hourly_data, "meta", "local_timezone"),
+        fallback_timezone,
+        astro.timezone if astro is not None else None,
+    )
+    sun_windows = _valid_sun_windows(astro, tz)
+
     hours: list[HourlyForecastPoint] = []
-    for item in data.get("data") or ():
-        if (
-            not isinstance(item, Mapping)
-            or (time := _datetime(item.get("time"))) is None
-        ):
+    for day in fcst:
+        if not isinstance(day, Mapping):
             continue
-        is_night = item.get("is_night")
-        hours.append(
-            HourlyForecastPoint(
-                time=time,
-                temperature=_float(item.get("temp")),
-                apparent_temperature=_float(item.get("temp_feels_like")),
-                dew_point=_float(item.get("dew_point")),
-                humidity=_int(item.get("relative_humidity")),
-                wind_speed=_float(_get(item, "wind", "speed_kilometre")),
-                wind_gust=_float(_get(item, "wind", "gust_speed_kilometre")),
-                wind_direction=_str(_get(item, "wind", "direction")),
-                rain_chance=_int(_get(item, "rain", "chance")),
-                rain_amount_min=_float(_get(item, "rain", "amount", "min")),
-                rain_amount_max=_float(_get(item, "rain", "amount", "max")),
-                uv_index=_float(item.get("uv")),
-                icon_descriptor=_str(item.get("icon_descriptor")),
-                is_night=is_night if isinstance(is_night, bool) else None,
+        entries = day.get("1hourly")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            when = _datetime(entry.get("time_utc"))
+            if when is None or when.tzinfo is None:
+                continue
+            surf_air = _get(entry, "atm", "surf_air")
+            wind = _get(surf_air, "wind")
+            wind_bearing = _float(_get(wind, "dirn_10m_deg_t"), 1)
+            bucket = _match_bucket(when, starts, buckets)
+            hours.append(
+                HourlyForecastPoint(
+                    time=when,
+                    temperature=_float(_get(surf_air, "temp_cel"), 1),
+                    apparent_temperature=_float(_get(surf_air, "temp_apparent_cel"), 1),
+                    dew_point=_float(_get(surf_air, "temp_dew_pt_cel"), 1),
+                    humidity=_int(_get(surf_air, "hum_relative_percent")),
+                    wind_speed=_mps_to_kmh(_get(wind, "speed_10m_avg_mps")),
+                    wind_gust=_mps_to_kmh(_get(wind, "gust_speed_10m_max_mps")),
+                    wind_direction=bearing_to_compass(wind_bearing),
+                    wind_bearing=wind_bearing,
+                    rain_chance=bucket.rain_chance if bucket is not None else None,
+                    rain_amount_min=None,
+                    rain_amount_max=(
+                        bucket.rain_amount_max if bucket is not None else None
+                    ),
+                    uv_index=_uv_index(
+                        _get(surf_air, "radiation", "uv_clear_sky_code")
+                    ),
+                    icon_descriptor=(
+                        bucket.icon_descriptor if bucket is not None else None
+                    ),
+                    is_night=_is_night(when, sun_windows, tz),
+                )
             )
-        )
+
+    hours.sort(key=lambda point: point.time)
+    while hours and not _has_hourly_atmosphere(hours[-1]):
+        hours.pop()
+
     return HourlyForecast(
-        issued_at=_datetime(_get(data, "metadata", "issue_time")),
+        issued_at=_datetime(_get(hourly_data, "meta", "issue_time_utc")),
         hours=tuple(hours),
     )
 
 
-def parse_legacy_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
-    """Parse a BoM app API warnings list, excluding cancellations."""
+# --- BoM apikey/v1 Weather Warnings ------------------------------------------
+
+
+def _warning_group_type(severity_codes: Sequence[str]) -> str | None:
+    if any(code in WARNING_MAJOR_SEVERITIES for code in severity_codes):
+        return "major"
+    if any(code in WARNING_MINOR_SEVERITIES for code in severity_codes):
+        return "minor"
+    return None
+
+
+def parse_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
+    """Parse ``/warnings/list`` into active Weather Warnings."""
+    raw_warnings = data.get("warnings")
+    if not isinstance(raw_warnings, list):
+        raise BomParseError("Warnings response has no warnings list")
+
     warnings: list[WeatherWarning] = []
-    for item in data.get("data") or ():
-        if not isinstance(item, Mapping) or not item.get("id"):
+    for item in raw_warnings:
+        if not isinstance(item, Mapping):
             continue
+        warning_id = _str(item.get("id"))
+        if warning_id is None:
+            continue
+
+        raw_type = _str(item.get("type"))
+        warning_type = (
+            WARNING_TYPES.get(raw_type.upper(), raw_type)
+            if raw_type is not None
+            else None
+        )
+
+        raw_severities = item.get("severity_code")
+        severity_codes = (
+            [
+                code.upper()
+                for entry in raw_severities
+                if (code := _str(entry)) is not None
+            ]
+            if isinstance(raw_severities, list)
+            else []
+        )
+
+        issue_type = _str(item.get("issue_type"))
+        issue_lower = issue_type.lower() if issue_type is not None else None
+        is_cancelled = (
+            issue_lower is not None and issue_lower.startswith("cancel")
+        ) or (bool(severity_codes) and all(code == "CAN" for code in severity_codes))
+        phase = "cancelled" if is_cancelled else issue_lower
+
         warning = WeatherWarning(
-            id=str(item["id"]),
-            type=_str(item.get("type")),
-            title=_str(item.get("title")),
-            short_title=_str(item.get("short_title")),
-            state=_str(item.get("state")),
-            group_type=_str(item.get("warning_group_type")),
-            phase=_str(item.get("phase")),
-            issued_at=_datetime(item.get("issue_time")),
-            expires_at=_datetime(item.get("expiry_time")),
+            id=warning_id,
+            type=warning_type,
+            title=strip_html(item.get("title")),
+            short_title=None,
+            state=_str(item.get("area_state_code")),
+            group_type=_warning_group_type(severity_codes),
+            phase=phase,
+            issued_at=_datetime(item.get("issue_datetime_utc")),
+            expires_at=_datetime(item.get("expires_datetime_utc")),
         )
         if not warning.is_cancelled:
             warnings.append(warning)
     return warnings
 
 
-def parse_legacy_warning(data: Mapping[str, Any]) -> WarningDetails:
-    """Parse a BoM app API warning detail response."""
-    item = data.get("data")
-    if not isinstance(item, Mapping) or not item.get("id"):
-        raise BomParseError("Warning response has no data")
+def _is_cancelled_info(section: Mapping[str, Any]) -> bool:
+    phase = _str(section.get("phase"))
+    if phase is not None and phase.upper().startswith("CAN"):
+        return True
+    severity = _str(section.get("severity_code"))
+    return severity is not None and severity.upper() == "CAN"
+
+
+def parse_warning_details(data: Mapping[str, Any]) -> WarningDetails:
+    """Parse ``/warnings/warning/{product_id}`` into WarningDetails."""
+    warning = data.get("warning")
+    if not isinstance(warning, Mapping):
+        raise BomParseError("Warning response has no warning data")
+    warning_id = _str(warning.get("id")) or _str(_get(data, "ref", "product", "number"))
+    if warning_id is None:
+        raise BomParseError("Warning response has no warning ID")
+
+    parts: dict[str, None] = {}
+    raw_info = warning.get("info")
+    if isinstance(raw_info, list):
+        for section in raw_info:
+            if not isinstance(section, Mapping) or _is_cancelled_info(section):
+                continue
+            for field in ("summary", "situation"):
+                if (text := strip_html(section.get(field))) is not None:
+                    parts[text] = None
+
+    if not parts:
+        for field in ("advice", "instruction"):
+            if (text := strip_html(warning.get(field))) is not None:
+                parts[text] = None
+
     return WarningDetails(
-        id=str(item["id"]),
-        title=_str(item.get("title")),
-        message=strip_html(item.get("message")),
-        issued_at=_datetime(item.get("issue_time")),
-        expires_at=_datetime(item.get("expiry_time")),
+        id=warning_id,
+        title=strip_html(warning.get("title")),
+        message="\n\n".join(parts) or None,
+        issued_at=_datetime(_get(data, "meta", "issue_datetime_utc")),
+        expires_at=_datetime(warning.get("expires_datetime_utc")),
     )

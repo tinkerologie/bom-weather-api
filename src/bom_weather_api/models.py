@@ -8,7 +8,7 @@ model fields are optional and parsing never raises on missing values.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import html
+from html.parser import HTMLParser
 import math
 import re
 from typing import TYPE_CHECKING, Any
@@ -19,17 +19,73 @@ from .geohash import geohash_encode
 if TYPE_CHECKING:
     from datetime import date, datetime
 
-_TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _BLANK_LINES_RE = re.compile(r"\n\s*\n+")
 _EARTH_RADIUS_KM = 6371.0
+_SKIP_HTML_TAGS = frozenset({"script", "style", "svg"})
+_BLOCK_HTML_TAGS = frozenset(
+    {
+        "article",
+        "blockquote",
+        "div",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "p",
+        "section",
+        "tr",
+    }
+)
+_LINE_HTML_TAGS = frozenset({"br", "td", "th"})
+
+
+class _HtmlTextExtractor(HTMLParser):
+    """Extract plain text from HTML fragments while ignoring active elements."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _SKIP_HTML_TAGS:
+            self._skip_stack.append(tag)
+        elif not self._skip_stack:
+            if tag in _BLOCK_HTML_TAGS:
+                self._parts.append("\n\n")
+            elif tag in _LINE_HTML_TAGS:
+                self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _SKIP_HTML_TAGS:
+            if self._skip_stack and self._skip_stack[-1] == tag:
+                self._skip_stack.pop()
+        elif not self._skip_stack and tag in _BLOCK_HTML_TAGS:
+            self._parts.append("\n\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_stack:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self._parts)
 
 
 def strip_html(value: Any) -> str | None:
     """Convert a BoM HTML fragment to plain text, keeping paragraph breaks."""
     if not isinstance(value, str):
         return None
-    text = html.unescape(_TAG_RE.sub("\n", value)).replace("\xa0", " ")
+    parser = _HtmlTextExtractor()
+    parser.feed(value)
+    parser.close()
+    text = parser.text().replace("\xa0", " ")
     text = _SPACE_RE.sub(" ", text)
     lines = "\n".join(line.strip() for line in text.split("\n"))
     return _BLANK_LINES_RE.sub("\n\n", lines).strip() or None
@@ -37,7 +93,7 @@ def strip_html(value: Any) -> str | None:
 
 def bearing_to_compass(bearing: float | None) -> str | None:
     """Convert a bearing in degrees to a 16-point compass direction."""
-    if bearing is None:
+    if bearing is None or not math.isfinite(bearing):
         return None
     return COMPASS_POINTS[int((bearing % 360 + 11.25) // 22.5) % 16]
 
@@ -66,7 +122,7 @@ class Coordinate:
 
     @property
     def geohash(self) -> str:
-        """Return the 6-character geohash used by the BoM app API."""
+        """Return the 6-character geohash for this coordinate."""
         return geohash_encode(self.latitude, self.longitude, 6)
 
     def distance_to(self, other: Coordinate) -> float:
@@ -200,7 +256,7 @@ class DailyForecastDay:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NowForecast:
-    """The "now and later" temperatures shown at the top of the BoM app."""
+    """The "now and later" temperatures (not populated by ``apikey/v1``)."""
 
     is_night: bool | None = None
     now_label: str | None = None
@@ -233,6 +289,8 @@ class HourlyForecastPoint:
     wind_gust: float | None = None
     """Wind gust (km/h)."""
     wind_direction: str | None = None
+    wind_bearing: float | None = None
+    """Wind direction in degrees true."""
     rain_chance: int | None = None
     rain_amount_min: float | None = None
     rain_amount_max: float | None = None
@@ -240,10 +298,12 @@ class HourlyForecastPoint:
     icon_descriptor: str | None = None
     is_night: bool | None = None
 
-    @property
-    def wind_bearing(self) -> float | None:
-        """Return the wind direction in degrees."""
-        return compass_to_bearing(self.wind_direction)
+    def __post_init__(self) -> None:
+        """Fall back to compass-derived wind bearing when numeric bearing is absent."""
+        if self.wind_bearing is None and self.wind_direction is not None:
+            object.__setattr__(
+                self, "wind_bearing", compass_to_bearing(self.wind_direction)
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
