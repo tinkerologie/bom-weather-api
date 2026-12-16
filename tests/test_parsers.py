@@ -10,8 +10,10 @@ import pytest
 from bom_weather_api import (
     BomParseError,
     Coordinate,
+    DailyForecast,
     DailyForecastDay,
     HourlyForecastPoint,
+    NowForecast,
     bearing_to_compass,
     compass_to_bearing,
     geohash_encode,
@@ -23,7 +25,7 @@ from bom_weather_api.parsers import (
     AstroForecast,
     ForecastGridCell,
     _float,
-    merge_legacy_daily,
+    merge_daily_extras,
     parse_astro,
     parse_hourly_forecast,
     parse_locations,
@@ -197,55 +199,345 @@ def test_parse_precis_partial_data() -> None:
     assert second.short_text is None
 
 
-def test_merge_legacy_daily_handles_gaps() -> None:
-    forecast = parse_precis(PRECIS, "X_PT001")
-    merged = merge_legacy_daily(
-        forecast,
-        {
-            "data": [
-                "junk",
-                {"date": None},
-                {
-                    "date": "2026-10-27T14:00:00Z",
-                    "uv": {"category": "veryhigh", "max_index": 9},
-                    "rain": {"amount": {"min": 0, "max": 3}},
-                    "now": {"is_night": "no", "temp_now": None},
-                },
-            ]
-        },
+def test_merge_daily_extras_fixtures_and_ftp_authority() -> None:
+    precis = parse_precis(
+        b"""<product>
+        <amoc>
+          <issue-time-utc>2026-12-15T22:00:00Z</issue-time-utc>
+          <next-routine-issue-time-utc>2026-12-16T06:00:00Z</next-routine-issue-time-utc>
+        </amoc>
+        <forecast><area aac="QLD_PT001" type="location">
+          <forecast-period start-time-local="2026-12-16T09:00:00+10:00">
+            <element type="forecast_icon_code">3</element>
+            <element type="air_temperature_maximum">29</element>
+            <text type="precis">FTP precis text.</text>
+            <text type="probability_of_precipitation">50%</text>
+          </forecast-period>
+          <forecast-period start-time-local="2026-12-20T00:00:00+10:00">
+            <element type="forecast_icon_code">11</element>
+            <element type="precipitation_range">1 to 5 mm</element>
+            <element type="air_temperature_minimum">20</element>
+            <element type="air_temperature_maximum">28</element>
+            <text type="precis">FTP day 4.</text>
+            <text type="probability_of_precipitation">60%</text>
+          </forecast-period>
+        </area></forecast></product>""",
+        "QLD_PT001",
     )
-    first, second = merged.days
-    assert first.uv_category == "very_high"
-    assert first.uv_index == 9
-    # The précis range wins over the app API amounts.
-    assert (first.rain_amount_min, first.rain_amount_max) == (2.0, 10.0)
-    assert second.uv_category is None
-    assert merged.now is not None
-    assert merged.now.is_night is None
-    assert merged.now.now_temp is None
-
-
-def test_merge_legacy_daily_empty_forecast() -> None:
-    forecast = parse_precis(b"<product><area aac='A' type='location'/></product>", "A")
-    merged = merge_legacy_daily(
-        forecast, {"data": [{"date": "2026-10-27T14:00:00Z", "uv": None}]}
+    astro = parse_astro(load_api_json("astro.json"))
+    merged = merge_daily_extras(
+        precis,
+        daily=load_api_json("daily.json"),
+        texts=load_api_json("texts.json"),
+        astro=astro,
     )
-    assert merged.days == ()
+
+    assert merged.issued_at == datetime(2026, 12, 15, 22, 0, tzinfo=UTC)
+    assert merged.next_issue_at == datetime(2026, 12, 16, 6, 0, tzinfo=UTC)
     assert merged.now is None
 
+    day0, day4 = merged.days
+    # Base FTP Précis Forecast fields remain strictly authoritative.
+    assert day0.temp_max == 29.0
+    assert day0.temp_min is None
+    assert day0.icon_code == 3
+    assert day0.short_text == "FTP precis text."
+    assert day0.rain_chance == 50
+    assert day0.rain_amount_min is None
+    assert day0.rain_amount_max is None
+    # Extras merged from daily, texts, and astro.
+    assert day0.uv_index == 12.9
+    assert day0.uv_category == "extreme"
+    assert day0.uv_start == datetime(2026, 12, 15, 21, 20, tzinfo=UTC)
+    assert day0.uv_end == datetime(2026, 12, 16, 5, 50, tzinfo=UTC)
+    assert (
+        day0.extended_text
+        == "Partly cloudy. Medium chance of showers, most likely in the afternoon and evening. The chance of a thunderstorm in the afternoon and evening. Light winds."
+    )
+    assert day0.fire_danger == "Moderate"
+    assert day0.sunrise == datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC)
+    assert day0.sunset == datetime(2026, 12, 16, 8, 39, 34, tzinfo=UTC)
 
-def test_merge_legacy_daily_across_dst_change() -> None:
-    """Dates still match when the UTC offset changes during the forecast."""
+    # Day 4 has empty radiation and null fire danger in real fixtures.
+    assert (day4.rain_amount_min, day4.rain_amount_max) == (1.0, 5.0)
+    assert day4.uv_index is None
+    assert day4.uv_category is None
+    assert day4.uv_start is None
+    assert day4.uv_end is None
+    assert day4.fire_danger is None
+    assert day4.extended_text is not None
+    assert day4.sunrise == datetime(2026, 12, 19, 18, 48, 51, tzinfo=UTC)
+    assert day4.sunset == datetime(2026, 12, 20, 8, 41, 49, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("raw_uv", "expected_index", "expected_category"),
+    [
+        (None, None, None),
+        (-1.0, None, None),
+        (float("inf"), None, None),
+        (0.0, 0.0, "low"),
+        (2.44, 2.4, "low"),
+        (2.56, 2.6, "moderate"),
+        (5.44, 5.4, "moderate"),
+        (5.56, 5.6, "high"),
+        (7.44, 7.4, "high"),
+        (7.56, 7.6, "very_high"),
+        (10.44, 10.4, "very_high"),
+        (10.56, 10.6, "extreme"),
+        (12.9421, 12.9, "extreme"),
+    ],
+)
+def test_merge_daily_extras_uv_rounding_and_categories(
+    raw_uv: float | None,
+    expected_index: float | None,
+    expected_category: str | None,
+) -> None:
+    forecast = parse_precis(PRECIS, "X_PT001")
+    merged = merge_daily_extras(
+        forecast,
+        daily={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-10-27T14:00:00Z",
+                        "atm": {
+                            "surf_air": {"radiation": {"uv_clear_sky_max_code": raw_uv}}
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    assert merged.days[0].uv_index == expected_index
+    assert merged.days[0].uv_category == expected_category
+    assert merged.days[1].uv_index is None
+
+
+@pytest.mark.parametrize(
+    ("weather", "expected_text"),
+    [
+        (
+            {
+                "locality_text": "Locality",
+                "metropolitan_text": "Metro",
+                "public_district_text": "District",
+                "coast_text": "Coast",
+                "region_text": "Region",
+            },
+            "Locality",
+        ),
+        (
+            {
+                "locality_text": "  ",
+                "metropolitan_text": "Metro",
+                "public_district_text": "District",
+            },
+            "Metro",
+        ),
+        (
+            {
+                "metropolitan_text": None,
+                "public_district_text": "District",
+                "coast_text": "Coast",
+            },
+            "District",
+        ),
+        ({"coast_text": "Coast", "region_text": "Region"}, "Coast"),
+        ({"region_text": "Region"}, "Region"),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_merge_daily_extras_extended_text_priority(
+    weather: dict[str, object] | None, expected_text: str | None
+) -> None:
+    forecast = parse_precis(PRECIS, "X_PT001")
+    merged = merge_daily_extras(
+        forecast,
+        texts={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-10-27T14:00:00Z",
+                        "atm": {"surf_air": {"weather": weather}},
+                    }
+                ]
+            },
+        },
+    )
+    assert merged.days[0].extended_text == expected_text
+
+
+@pytest.mark.parametrize(
+    ("fire_danger", "expected_fire"),
+    [
+        (
+            {
+                "rating": {
+                    "fire_district_code": "High",
+                    "public_district_code": "Moderate",
+                },
+                "locality_text": "Low",
+            },
+            "High",
+        ),
+        (
+            {
+                "rating": {
+                    "fire_district_code": None,
+                    "public_district_code": "Moderate",
+                },
+                "locality_text": "Low",
+            },
+            "Moderate",
+        ),
+        (
+            {"rating": {}, "locality_text": "Extreme", "metropolitan_text": "High"},
+            "Extreme",
+        ),
+        ({"metropolitan_text": "Catastrophic"}, "Catastrophic"),
+        ({"public_district_text": "High"}, "High"),
+        ({"region_text": "Moderate"}, "Moderate"),
+        ({}, None),
+    ],
+)
+def test_merge_daily_extras_fire_danger_priority(
+    fire_danger: dict[str, object], expected_fire: str | None
+) -> None:
+    forecast = parse_precis(PRECIS, "X_PT001")
+    merged = merge_daily_extras(
+        forecast,
+        texts={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-10-27T14:00:00Z",
+                        "terr": {"surf_land": {"fire_danger": fire_danger}},
+                    }
+                ]
+            },
+        },
+    )
+    assert merged.days[0].fire_danger == expected_fire
+
+
+def test_merge_daily_extras_across_dst_change() -> None:
+    """ZoneInfo resolves local dates across Australia/Sydney DST transition."""
     forecast = parse_precis(
-        b"""<product><area aac="A" type="location">
-        <forecast-period start-time-local="2026-10-04T00:00:00+11:00"/>
+        b"""<product><area aac="NSW_PT131" type="location">
+        <forecast-period start-time-local="2026-10-03T00:00:00+10:00"/>
+        <forecast-period start-time-local="2026-10-05T00:00:00+11:00"/>
         </area></product>""",
-        "A",
+        "NSW_PT131",
     )
-    merged = merge_legacy_daily(
-        forecast, {"data": [{"date": "2026-10-03T14:00:00Z", "fire_danger": "High"}]}
+    # 2026-10-02T14:00:00Z is 2026-10-03 00:00 +10:00 (AEST)
+    # 2026-10-04T13:00:00Z is 2026-10-05 00:00 +11:00 (AEDT, after DST starts 2026-10-04)
+    merged = merge_daily_extras(
+        forecast,
+        daily={
+            "meta": {"local_timezone": "Australia/Sydney"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-10-02T14:00:00Z",
+                        "atm": {
+                            "surf_air": {"radiation": {"uv_clear_sky_max_code": 6.2}}
+                        },
+                    },
+                    {
+                        "date_utc": "2026-10-04T13:00:00Z",
+                        "atm": {
+                            "surf_air": {"radiation": {"uv_clear_sky_max_code": 8.4}}
+                        },
+                    },
+                ]
+            },
+        },
+        texts={
+            "meta": {},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-10-04T13:00:00Z",
+                        "terr": {
+                            "surf_land": {
+                                "fire_danger": {
+                                    "rating": {"fire_district_code": "High"}
+                                }
+                            }
+                        },
+                    }
+                ]
+            },
+        },
+        timezone="Australia/Sydney",
     )
-    assert merged.days[0].fire_danger == "High"
+    before_dst, after_dst = merged.days
+    assert before_dst.date == date(2026, 10, 3)
+    assert before_dst.uv_index == 6.2
+    assert before_dst.uv_category == "high"
+    assert before_dst.fire_danger is None
+    assert after_dst.date == date(2026, 10, 5)
+    assert after_dst.uv_index == 8.4
+    assert after_dst.uv_category == "very_high"
+    assert after_dst.fire_danger == "High"
+
+
+def test_merge_daily_extras_gaps_missing_tz_and_clears_now() -> None:
+    forecast = parse_precis(PRECIS, "X_PT001")
+    with_now = DailyForecast(
+        issued_at=forecast.issued_at,
+        next_issue_at=forecast.next_issue_at,
+        days=forecast.days,
+        now=NowForecast(now_label="Max", now_temp=29.0),
+    )
+    # Invalid/missing timezone skips matching instead of guessing; junk entries skipped.
+    no_tz = merge_daily_extras(
+        with_now,
+        daily={
+            "meta": {"local_timezone": "Mars/Olympus"},
+            "fcst": {"daily": [{"date_utc": "2026-10-27T14:00:00Z"}]},
+        },
+        texts={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    "not-a-dict",
+                    {"date_utc": None},
+                    {"date_utc": "2026-10-28T00:00:00"},  # naive datetime skipped
+                ]
+            },
+        },
+    )
+    assert no_tz.now is None
+    assert no_tz.days[0].uv_index is None
+    assert no_tz.days[0].extended_text is None
+
+    # Empty forecast days.
+    empty = parse_precis(b"<product><area aac='A' type='location'/></product>", "A")
+    assert merge_daily_extras(empty).days == ()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"daily": {}}, "Daily forecast"),
+        ({"daily": {"fcst": None}}, "Daily forecast"),
+        ({"daily": {"fcst": {"daily": "bad"}}}, "Daily forecast"),
+        ({"texts": {}}, "Forecast texts"),
+        ({"texts": {"fcst": {"daily": 123}}}, "Forecast texts"),
+    ],
+)
+def test_merge_daily_extras_malformed_raises_parse_error(
+    kwargs: dict[str, object], match: str
+) -> None:
+    forecast = parse_precis(PRECIS, "X_PT001")
+    with pytest.raises(BomParseError, match=match):
+        merge_daily_extras(forecast, **kwargs)  # type: ignore[arg-type]
 
 
 OBSERVATIONS = b"""<product><observations>

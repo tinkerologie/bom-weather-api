@@ -9,7 +9,7 @@ that backs the BoM app.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from decimal import ROUND_DOWN, Decimal
 from functools import partial
@@ -58,7 +58,7 @@ from .models import (
 from .parsers import (
     AstroForecast,
     ForecastGridCell,
-    merge_legacy_daily,
+    merge_daily_extras,
     parse_astro,
     parse_hourly_forecast,
     parse_locations,
@@ -375,14 +375,62 @@ class BomClient:
 
     # --- Forecasts ---------------------------------------------------------
 
+    async def _fetch_daily_extras(
+        self, location: ForecastLocation
+    ) -> tuple[
+        Mapping[str, Any] | None,
+        Mapping[str, Any] | None,
+        AstroForecast | None,
+        str | None,
+    ]:
+        """Fetch daily UV, texts, and astro extras with independent degradation."""
+        grid: ForecastGridCell | None = None
+        try:
+            grid = await self._resolve_location(location)
+        except BomError as err:
+            _LOGGER.debug("Place resolution unavailable for %s: %s", location.aac, err)
+
+        tz_name = grid.timezone if grid is not None else location.timezone
+        tasks: dict[str, Awaitable[Any]] = {
+            "astro": self._get_astro(location.coordinate),
+        }
+        if grid is not None:
+            tasks["daily"] = self._api_get(
+                f"/forecasts/daily/{grid.x}/{grid.y}",
+                params={"timezone": grid.timezone},
+            )
+        if tz_name is not None:
+            text_params = [
+                *(("aac", aac) for aac in _texts_aacs(location, grid)),
+                ("timezone", tz_name),
+            ]
+            tasks["texts"] = self._api_get("/forecasts/texts", params=text_params)
+
+        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        resolved: dict[str, Any] = {}
+        for name, result in zip(tasks, results, strict=True):
+            if isinstance(result, BomError):
+                _LOGGER.debug("Daily %s extras unavailable: %s", name, result)
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            resolved[name] = result
+        return (
+            resolved.get("daily"),
+            resolved.get("texts"),
+            resolved.get("astro"),
+            tz_name,
+        )
+
     async def get_daily_forecast(
         self, location: ForecastLocation, *, extras: bool = True
     ) -> DailyForecast:
         """Return the daily town forecast for a location.
 
-        With ``extras=True`` the forecast is enriched with extended text, UV,
-        fire danger and sun times from the BoM app API. If that request fails
-        the base forecast is still returned.
+        With ``extras=True`` the FTP Précis Forecast is enriched with extended
+        text, UV, fire danger and sun times from ``api.bom.gov.au/apikey/v1``.
+        Each extras source degrades independently on ``BomError`` while keeping
+        the base Précis Forecast authoritative.
         """
         product = PRECIS_PRODUCTS[location.product_state]
         forecast_task = self._ftp(
@@ -392,20 +440,41 @@ class BomClient:
         if not extras:
             return await forecast_task
         forecast: DailyForecast | BaseException
-        legacy: Mapping[str, Any] | BaseException
-        forecast, legacy = await asyncio.gather(
+        extras_result: (
+            tuple[
+                Mapping[str, Any] | None,
+                Mapping[str, Any] | None,
+                AstroForecast | None,
+                str | None,
+            ]
+            | BaseException
+        )
+        forecast, extras_result = await asyncio.gather(
             forecast_task,
-            self._legacy(f"/locations/{location.coordinate.geohash}/forecasts/daily"),
+            self._fetch_daily_extras(location),
             return_exceptions=True,
         )
         if isinstance(forecast, BaseException):
             raise forecast
-        if isinstance(legacy, BomError):
-            _LOGGER.debug("Forecast extras unavailable: %s", legacy)
-            return forecast
-        if isinstance(legacy, BaseException):
-            raise legacy
-        return merge_legacy_daily(forecast, legacy)
+        if isinstance(extras_result, BaseException):
+            raise extras_result
+        daily_data, texts_data, astro_data, tz_name = extras_result
+        for name, apply in (
+            (
+                "daily",
+                partial(merge_daily_extras, daily=daily_data, timezone=tz_name),
+            ),
+            (
+                "texts",
+                partial(merge_daily_extras, texts=texts_data, timezone=tz_name),
+            ),
+            ("astro", partial(merge_daily_extras, astro=astro_data)),
+        ):
+            try:
+                forecast = _parse(partial(apply, forecast))
+            except BomError as err:
+                _LOGGER.debug("Daily %s extras parse failed: %s", name, err)
+        return forecast
 
     async def get_hourly_forecast(self, coordinate: Coordinate) -> HourlyForecast:
         """Return the hourly forecast for a coordinate."""
@@ -482,6 +551,23 @@ class BomClient:
             raise ValueError(f"Invalid warning ID: {warning_id}")
         data = await self._api_get(f"/warnings/warning/{warning_id}")
         return _parse(lambda: parse_warning_details(data))
+
+
+def _texts_aacs(
+    location: ForecastLocation, grid: ForecastGridCell | None
+) -> tuple[str, ...]:
+    seen: dict[str, None] = {}
+    if grid is not None:
+        for aac in grid.hierarchy_aacs:
+            seen[aac] = None
+    for fallback_aac in (
+        location.aac,
+        location.public_district,
+        location.fire_district,
+    ):
+        if fallback_aac:
+            seen[fallback_aac] = None
+    return tuple(seen)
 
 
 def _is_json_content_type(content_type: str) -> bool:
