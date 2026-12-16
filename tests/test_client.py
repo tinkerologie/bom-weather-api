@@ -247,58 +247,122 @@ async def test_get_hourly_forecast(client: BomClient, mock_api: aiointercept) ->
 
 
 async def test_get_warnings(client: BomClient, mock_api: aiointercept) -> None:
-    mock_api.get(
-        url("/locations/r75t3u/warnings"), payload=load_json("warnings_active.json")
+    mock_api.get(api_url("/warnings/list"), payload=load_api_json("warnings_list.json"))
+    # Truncates toward zero to 2 decimal places (ROUND_DOWN): 153.0251 -> 153.02, -27.4698 -> -27.46.
+    warnings = await client.get_warnings(
+        Coordinate(latitude=-27.4698, longitude=153.0251)
     )
-    warnings = await client.get_warnings(Coordinate(latitude=-27.18, longitude=151.25))
     assert len(warnings) == 1
     warning = warnings[0]
-    assert warning.id == "QLD_RC170_IDQ20829"
-    assert warning.type == "flood_warning"
-    assert warning.short_title == "Flood Warning"
+    assert warning.id == "IDQ21013"
+    assert warning.type == "heatwave_warning"
+    assert warning.title == "Heatwave warning"
+    assert warning.short_title is None
+    assert warning.state == "QLD"
     assert warning.group_type == "major"
-    assert warning.phase == "new"
+    assert warning.phase == "alert"
+    assert warning.issued_at == datetime(2026, 12, 15, 4, 10, 21, tzinfo=UTC)
+    assert warning.expires_at == datetime(2026, 12, 16, 10, 10, 21, tzinfo=UTC)
     assert warning.message is None
+
+    ((_, calls),) = mock_api.requests.items()
+    assert calls[0].kwargs["query"] == {
+        "area_type": ["coordinate"],
+        "area_code": ["153.02,-27.46"],
+    }
 
 
 async def test_get_warnings_none(client: BomClient, mock_api: aiointercept) -> None:
     mock_api.get(
-        url(f"/locations/{BRISBANE_GEOHASH}/warnings"),
-        payload=load_json("warnings.json"),
+        api_url("/warnings/list"),
+        payload=load_api_json("warnings_empty.json"),
     )
     assert await client.get_warnings(BRISBANE, details=True) == []
+    ((_, calls),) = mock_api.requests.items()
+    assert calls[0].kwargs["query"] == {
+        "area_type": ["coordinate"],
+        "area_code": ["153.03,-27.48"],
+    }
 
 
 async def test_get_warnings_with_details(
     client: BomClient, mock_api: aiointercept
 ) -> None:
     mock_api.get(
-        url(f"/locations/{BRISBANE_GEOHASH}/warnings"),
+        api_url("/warnings/list"),
         payload={
-            "data": [
-                {"id": "QLD_RC170_IDQ20829", "phase": "new"},
-                {"id": "missing", "phase": "update"},
-                {"id": "gone", "phase": "cancelled"},
+            "warnings": [
+                {
+                    "id": "IDQ21013",
+                    "type": "WHW",
+                    "issue_type": "Alert",
+                    "severity_code": ["SEV"],
+                },
+                {
+                    "id": "IDN21013",
+                    "type": "WHW",
+                    "issue_type": "Update",
+                    "severity_code": ["SEV", "CAN"],
+                },
+                {
+                    "id": "IDQ99999",
+                    "type": "WST",
+                    "issue_type": "Update",
+                    "severity_code": ["STD"],
+                },
+                {
+                    "id": "IDQ21098",
+                    "type": "WHW",
+                    "issue_type": "Cancellation",
+                    "severity_code": ["SEV"],
+                },
+                {
+                    "id": "IDQ21099",
+                    "type": "WHW",
+                    "issue_type": "Update",
+                    "severity_code": ["CAN"],
+                },
             ]
         },
     )
     mock_api.get(
-        url("/warnings/QLD_RC170_IDQ20829"), payload=load_json("warning_detail.json")
+        api_url("/warnings/warning/IDQ21013"),
+        payload=load_api_json("warning_detail.json"),
     )
-    mock_api.get(url("/warnings/missing"), status=404)
+    mock_api.get(
+        api_url("/warnings/warning/IDN21013"),
+        payload={
+            "warning": {
+                "id": "IDN21013",
+                "title": "<p>Heatwave warning</p>",
+                "advice": "<p>Stay cool.</p>",
+                "info": [],
+            }
+        },
+    )
+    mock_api.get(
+        api_url("/warnings/warning/IDQ99999"),
+        status=404,
+        body='{"errors":[{"code":"DMP-WARNING-ID-S0002"}]}',
+        headers={"Content-Type": "application/json"},
+    )
     warnings = await client.get_warnings(BRISBANE, details=True)
-    assert [w.id for w in warnings] == ["QLD_RC170_IDQ20829", "missing"]
+    assert [w.id for w in warnings] == ["IDQ21013", "IDN21013", "IDQ99999"]
     assert warnings[0].message is not None
-    assert "Initial Minor Flood Warning" in warnings[0].message
+    assert "Maximum temperatures in the mid thirties" in warnings[0].message
     assert "<" not in warnings[0].message
-    assert warnings[1].message is None
+    assert warnings[1].message == "Stay cool."
+    assert warnings[1].group_type == "major"
+    assert warnings[2].message is None
+    assert warnings[2].group_type == "minor"
 
 
 async def test_get_warnings_details_unexpected_error(
     client: BomClient, mock_api: aiointercept
 ) -> None:
     mock_api.get(
-        url(f"/locations/{BRISBANE_GEOHASH}/warnings"), payload={"data": [{"id": "a"}]}
+        api_url("/warnings/list"),
+        payload={"warnings": [{"id": "IDQ21013", "issue_type": "Alert"}]},
     )
     with (
         patch.object(client, "get_warning", side_effect=RuntimeError("boom")),
@@ -307,10 +371,72 @@ async def test_get_warnings_details_unexpected_error(
         await client.get_warnings(BRISBANE, details=True)
 
 
-async def test_get_warning_invalid(client: BomClient, mock_api: aiointercept) -> None:
-    mock_api.get(url("/warnings/x"), payload={"data": None})
+async def test_get_warnings_invalid_coordinate(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    with pytest.raises(ValueError, match="Invalid coordinate"):
+        await client.get_warnings(Coordinate(latitude=95.0, longitude=153.0))
+    assert not mock_api.requests
+
+
+async def test_get_warning(client: BomClient, mock_api: aiointercept) -> None:
+    mock_api.get(
+        api_url("/warnings/warning/IDQ21013"),
+        payload=load_api_json("warning_detail.json"),
+    )
+    details = await client.get_warning("IDQ21013")
+    assert details.id == "IDQ21013"
+    assert details.title == "Heatwave warning"
+    assert details.issued_at == datetime(2026, 12, 15, 4, 10, 21, tzinfo=UTC)
+    assert details.expires_at == datetime(2026, 12, 16, 10, 10, 21, tzinfo=UTC)
+    assert details.message is not None
+    assert "Brisbane Metropolitan Area" in details.message
+
+
+async def test_get_warning_errors(client: BomClient, mock_api: aiointercept) -> None:
+    mock_api.get(api_url("/warnings/warning/IDQ21013"), payload={"warning": None})
     with pytest.raises(BomParseError):
-        await client.get_warning("x")
+        await client.get_warning("IDQ21013")
+
+    mock_api.get(
+        api_url("/warnings/warning/IDQ99999"),
+        status=404,
+        body='{"errors":[{"code":"DMP-WARNING-ID-S0002"}]}',
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(BomNotFoundError):
+        await client.get_warning("IDQ99999")
+
+    mock_api.get(
+        api_url("/warnings/warning/IDQ99998"),
+        status=404,
+        body="<html>Access blocked</html>",
+        headers={"Content-Type": "text/html"},
+    )
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warning("IDQ99998")
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 404
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "x",
+        "idq21013",
+        "../evil",
+        "IDQ21013/extra",
+        "IDQ21013?foo=bar",
+        "QLD_RC170_IDQ20829",
+    ],
+)
+async def test_get_warning_rejects_invalid_product_id(
+    client: BomClient, mock_api: aiointercept, bad_id: str
+) -> None:
+    with pytest.raises(ValueError, match="Invalid warning ID"):
+        await client.get_warning(bad_id)
+    assert not mock_api.requests
 
 
 @pytest.mark.parametrize(
@@ -343,15 +469,15 @@ async def test_legacy_timeout(client: BomClient) -> None:
 
 
 async def test_rate_limit(client: BomClient, mock_api: aiointercept) -> None:
-    path = url(f"/locations/{BRISBANE_GEOHASH}/warnings")
+    path = url(f"/locations/{BRISBANE_GEOHASH}/forecasts/hourly")
     mock_api.get(path, status=429, headers={"Retry-After": "120"})
     with pytest.raises(BomRateLimitError) as exc:
-        await client.get_warnings(BRISBANE)
+        await client.get_hourly_forecast(BRISBANE)
     assert exc.value.retry_after == 120
     assert exc.value.status == 429
     mock_api.get(path, status=429)
     with pytest.raises(BomRateLimitError) as exc:
-        await client.get_warnings(BRISBANE)
+        await client.get_hourly_forecast(BRISBANE)
     assert exc.value.retry_after is None
 
 
@@ -365,9 +491,11 @@ async def test_invalid_ftp_content(client: BomClient, transport: FakeTransport) 
 
 
 async def test_owned_session(transport: FakeTransport, mock_api: aiointercept) -> None:
-    mock_api.get(url(f"/locations/{BRISBANE_GEOHASH}/warnings"), payload={"data": []})
+    mock_api.get(
+        url(f"/locations/{BRISBANE_GEOHASH}/forecasts/hourly"), payload={"data": []}
+    )
     async with BomClient(transport=transport, user_agent="test-agent/1.0") as client:
-        await client.get_warnings(BRISBANE)
+        await client.get_hourly_forecast(BRISBANE)
         session = client._session
         assert session is not None
     assert session.closed

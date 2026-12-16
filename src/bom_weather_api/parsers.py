@@ -6,7 +6,7 @@ and DBF parsers in a worker thread.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 import re
@@ -16,6 +16,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from defusedxml import ElementTree
 
+from .const import (
+    WARNING_MAJOR_SEVERITIES,
+    WARNING_MINOR_SEVERITIES,
+    WARNING_TYPES,
+)
 from .exceptions import BomParseError
 from .models import (
     Coordinate,
@@ -427,42 +432,6 @@ def parse_legacy_hourly(data: Mapping[str, Any]) -> HourlyForecast:
     )
 
 
-def parse_legacy_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
-    """Parse a BoM app API warnings list, excluding cancellations."""
-    warnings: list[WeatherWarning] = []
-    for item in data.get("data") or ():
-        if not isinstance(item, Mapping) or not item.get("id"):
-            continue
-        warning = WeatherWarning(
-            id=str(item["id"]),
-            type=_str(item.get("type")),
-            title=_str(item.get("title")),
-            short_title=_str(item.get("short_title")),
-            state=_str(item.get("state")),
-            group_type=_str(item.get("warning_group_type")),
-            phase=_str(item.get("phase")),
-            issued_at=_datetime(item.get("issue_time")),
-            expires_at=_datetime(item.get("expiry_time")),
-        )
-        if not warning.is_cancelled:
-            warnings.append(warning)
-    return warnings
-
-
-def parse_legacy_warning(data: Mapping[str, Any]) -> WarningDetails:
-    """Parse a BoM app API warning detail response."""
-    item = data.get("data")
-    if not isinstance(item, Mapping) or not item.get("id"):
-        raise BomParseError("Warning response has no data")
-    return WarningDetails(
-        id=str(item["id"]),
-        title=_str(item.get("title")),
-        message=strip_html(item.get("message")),
-        issued_at=_datetime(item.get("issue_time")),
-        expires_at=_datetime(item.get("expiry_time")),
-    )
-
-
 # --- BoM apikey/v1 place, grid and astronomical parsers ----------------------
 
 # Valid forecast-related Place Hierarchy keys for /forecasts/texts.
@@ -609,3 +578,110 @@ def parse_astro(
             sunset=_datetime(_get(entry, "astro", "sunset_utc")),
         )
     return AstroForecast(timezone=tz_name, days=days)
+
+
+# --- BoM apikey/v1 Weather Warnings ------------------------------------------
+
+
+def _warning_group_type(severity_codes: Sequence[str]) -> str | None:
+    if any(code in WARNING_MAJOR_SEVERITIES for code in severity_codes):
+        return "major"
+    if any(code in WARNING_MINOR_SEVERITIES for code in severity_codes):
+        return "minor"
+    return None
+
+
+def parse_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
+    """Parse ``/warnings/list`` into active Weather Warnings."""
+    raw_warnings = data.get("warnings")
+    if not isinstance(raw_warnings, list):
+        raise BomParseError("Warnings response has no warnings list")
+
+    warnings: list[WeatherWarning] = []
+    for item in raw_warnings:
+        if not isinstance(item, Mapping):
+            continue
+        warning_id = _str(item.get("id"))
+        if warning_id is None:
+            continue
+
+        raw_type = _str(item.get("type"))
+        warning_type = (
+            WARNING_TYPES.get(raw_type.upper(), raw_type)
+            if raw_type is not None
+            else None
+        )
+
+        raw_severities = item.get("severity_code")
+        severity_codes = (
+            [
+                code.upper()
+                for entry in raw_severities
+                if (code := _str(entry)) is not None
+            ]
+            if isinstance(raw_severities, list)
+            else []
+        )
+
+        issue_type = _str(item.get("issue_type"))
+        issue_lower = issue_type.lower() if issue_type is not None else None
+        is_cancelled = (
+            issue_lower is not None and issue_lower.startswith("cancel")
+        ) or (bool(severity_codes) and all(code == "CAN" for code in severity_codes))
+        phase = "cancelled" if is_cancelled else issue_lower
+
+        warning = WeatherWarning(
+            id=warning_id,
+            type=warning_type,
+            title=strip_html(item.get("title")),
+            short_title=None,
+            state=_str(item.get("area_state_code")),
+            group_type=_warning_group_type(severity_codes),
+            phase=phase,
+            issued_at=_datetime(item.get("issue_datetime_utc")),
+            expires_at=_datetime(item.get("expires_datetime_utc")),
+        )
+        if not warning.is_cancelled:
+            warnings.append(warning)
+    return warnings
+
+
+def _is_cancelled_info(section: Mapping[str, Any]) -> bool:
+    phase = _str(section.get("phase"))
+    if phase is not None and phase.upper().startswith("CAN"):
+        return True
+    severity = _str(section.get("severity_code"))
+    return severity is not None and severity.upper() == "CAN"
+
+
+def parse_warning_details(data: Mapping[str, Any]) -> WarningDetails:
+    """Parse ``/warnings/warning/{product_id}`` into WarningDetails."""
+    warning = data.get("warning")
+    if not isinstance(warning, Mapping):
+        raise BomParseError("Warning response has no warning data")
+    warning_id = _str(warning.get("id")) or _str(_get(data, "ref", "product", "number"))
+    if warning_id is None:
+        raise BomParseError("Warning response has no warning ID")
+
+    parts: dict[str, None] = {}
+    raw_info = warning.get("info")
+    if isinstance(raw_info, list):
+        for section in raw_info:
+            if not isinstance(section, Mapping) or _is_cancelled_info(section):
+                continue
+            for field in ("summary", "situation"):
+                if (text := strip_html(section.get(field))) is not None:
+                    parts[text] = None
+
+    if not parts:
+        for field in ("advice", "instruction"):
+            if (text := strip_html(warning.get(field))) is not None:
+                parts[text] = None
+
+    return WarningDetails(
+        id=warning_id,
+        title=strip_html(warning.get("title")),
+        message="\n\n".join(parts) or None,
+        issued_at=_datetime(_get(data, "meta", "issue_datetime_utc")),
+        expires_at=_datetime(warning.get("expires_datetime_utc")),
+    )
