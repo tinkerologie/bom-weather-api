@@ -31,12 +31,10 @@ from bom_weather_api.const import (
 )
 
 from .conftest import (
-    BRISBANE_GEOHASH,
     FakeTransport,
     api_url,
     ftp_file,
     load_api_json,
-    load_json,
     url,
 )
 
@@ -825,15 +823,15 @@ async def test_legacy_timeout(client: BomClient) -> None:
 
 
 async def test_rate_limit(client: BomClient, mock_api: aiointercept) -> None:
-    path = url(f"/locations/{BRISBANE_GEOHASH}/forecasts/hourly")
+    path = url("/test")
     mock_api.get(path, status=429, headers={"Retry-After": "120"})
     with pytest.raises(BomRateLimitError) as exc:
-        await client.get_hourly_forecast(BRISBANE)
+        await client._legacy("/test")
     assert exc.value.retry_after == 120
     assert exc.value.status == 429
     mock_api.get(path, status=429)
     with pytest.raises(BomRateLimitError) as exc:
-        await client.get_hourly_forecast(BRISBANE)
+        await client._legacy("/test")
     assert exc.value.retry_after is None
 
 
@@ -847,11 +845,9 @@ async def test_invalid_ftp_content(client: BomClient, transport: FakeTransport) 
 
 
 async def test_owned_session(transport: FakeTransport, mock_api: aiointercept) -> None:
-    mock_api.get(
-        url(f"/locations/{BRISBANE_GEOHASH}/forecasts/hourly"), payload={"data": []}
-    )
+    mock_api.get(url("/test"), payload={"data": []})
     async with BomClient(transport=transport, user_agent="test-agent/1.0") as client:
-        await client.get_hourly_forecast(BRISBANE)
+        await client._legacy("/test")
         session = client._session
         assert session is not None
     assert session.closed
