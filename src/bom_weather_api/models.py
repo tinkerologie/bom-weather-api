@@ -233,6 +233,8 @@ class HourlyForecastPoint:
     wind_gust: float | None = None
     """Wind gust (km/h)."""
     wind_direction: str | None = None
+    wind_bearing: float | None = None
+    """Wind direction in degrees true."""
     rain_chance: int | None = None
     rain_amount_min: float | None = None
     rain_amount_max: float | None = None
@@ -240,10 +242,12 @@ class HourlyForecastPoint:
     icon_descriptor: str | None = None
     is_night: bool | None = None
 
-    @property
-    def wind_bearing(self) -> float | None:
-        """Return the wind direction in degrees."""
-        return compass_to_bearing(self.wind_direction)
+    def __post_init__(self) -> None:
+        """Fall back to compass-derived wind bearing when numeric bearing is absent."""
+        if self.wind_bearing is None and self.wind_direction is not None:
+            object.__setattr__(
+                self, "wind_bearing", compass_to_bearing(self.wind_direction)
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

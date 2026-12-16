@@ -59,7 +59,7 @@ from .parsers import (
     ForecastGridCell,
     merge_legacy_daily,
     parse_astro,
-    parse_legacy_hourly,
+    parse_hourly_forecast,
     parse_legacy_warning,
     parse_legacy_warnings,
     parse_locations,
@@ -394,9 +394,38 @@ class BomClient:
         return merge_legacy_daily(forecast, legacy)
 
     async def get_hourly_forecast(self, coordinate: Coordinate) -> HourlyForecast:
-        """Return the hourly forecast for a coordinate (BoM app API)."""
-        data = await self._legacy(f"/locations/{coordinate.geohash}/forecasts/hourly")
-        return _parse(lambda: parse_legacy_hourly(data))
+        """Return the hourly forecast for a coordinate."""
+        grid = await self._resolve_coordinate(coordinate)
+        params = {"timezone": grid.timezone}
+        hourly_data: Mapping[str, Any] | BaseException
+        three_hourly_data: Mapping[str, Any] | BaseException
+        astro_result: AstroForecast | BaseException
+        hourly_data, three_hourly_data, astro_result = await asyncio.gather(
+            self._api_get(f"/forecasts/1hourly/{grid.x}/{grid.y}", params=params),
+            self._api_get(f"/forecasts/3hourly/{grid.x}/{grid.y}", params=params),
+            self._get_astro(coordinate),
+            return_exceptions=True,
+        )
+        if isinstance(hourly_data, BaseException):
+            raise hourly_data
+        if isinstance(three_hourly_data, BaseException):
+            raise three_hourly_data
+        astro: AstroForecast | None
+        if isinstance(astro_result, BomError):
+            _LOGGER.debug("Astronomical forecast unavailable: %s", astro_result)
+            astro = None
+        elif isinstance(astro_result, BaseException):
+            raise astro_result
+        else:
+            astro = astro_result
+        return _parse(
+            lambda: parse_hourly_forecast(
+                hourly_data,
+                three_hourly_data,
+                astro,
+                fallback_timezone=grid.timezone,
+            )
+        )
 
     # --- Warnings ----------------------------------------------------------
 
