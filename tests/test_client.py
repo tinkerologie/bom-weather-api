@@ -35,7 +35,6 @@ from .conftest import (
     api_url,
     ftp_file,
     load_api_json,
-    url,
 )
 
 BRISBANE = Coordinate(latitude=-27.4808, longitude=153.0389)
@@ -793,45 +792,16 @@ async def test_get_warning_rejects_invalid_product_id(
     assert not mock_api.requests
 
 
-@pytest.mark.parametrize(
-    ("kwargs", "error"),
-    [
-        ({"status": 404}, BomNotFoundError),
-        ({"status": 503}, BomResponseError),
-        ({"exception": True}, BomConnectionError),
-        ({"body": "<html>"}, BomParseError),
-        ({"payload": ["not", "an", "object"]}, BomParseError),
-    ],
-)
-async def test_legacy_errors(
-    client: BomClient,
-    mock_api: aiointercept,
-    kwargs: dict[str, Any],
-    error: type[Exception],
-) -> None:
-    mock_api.get(url("/test"), **kwargs)
-    with pytest.raises(error):
-        await client._legacy("/test")
-
-
-async def test_legacy_timeout(client: BomClient) -> None:
-    with (
-        patch.object(aiohttp.ClientSession, "get", side_effect=TimeoutError),
-        pytest.raises(BomTimeoutError),
-    ):
-        await client._legacy("/test")
-
-
 async def test_rate_limit(client: BomClient, mock_api: aiointercept) -> None:
-    path = url("/test")
+    path = api_url("/warnings/list")
     mock_api.get(path, status=429, headers={"Retry-After": "120"})
     with pytest.raises(BomRateLimitError) as exc:
-        await client._legacy("/test")
+        await client.get_warnings(BRISBANE)
     assert exc.value.retry_after == 120
     assert exc.value.status == 429
     mock_api.get(path, status=429)
     with pytest.raises(BomRateLimitError) as exc:
-        await client._legacy("/test")
+        await client.get_warnings(BRISBANE)
     assert exc.value.retry_after is None
 
 
@@ -845,14 +815,20 @@ async def test_invalid_ftp_content(client: BomClient, transport: FakeTransport) 
 
 
 async def test_owned_session(transport: FakeTransport, mock_api: aiointercept) -> None:
-    mock_api.get(url("/test"), payload={"data": []})
+    mock_api.get(
+        api_url("/warnings/list"), payload=load_api_json("warnings_empty.json")
+    )
     async with BomClient(transport=transport, user_agent="test-agent/1.0") as client:
-        await client._legacy("/test")
+        assert await client.get_warnings(BRISBANE) == []
         session = client._session
         assert session is not None
     assert session.closed
     ((_, calls),) = mock_api.requests.items()
-    assert calls[0].headers["User-Agent"] == "test-agent/1.0"
+    headers = calls[0].headers
+    assert headers["User-Agent"] == "test-agent/1.0"
+    assert headers["Accept"] == "application/json"
+    assert "Origin" not in headers
+    assert "Referer" not in headers
 
 
 async def test_external_session_not_closed(transport: FakeTransport) -> None:

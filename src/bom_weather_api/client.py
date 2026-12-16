@@ -1,9 +1,9 @@
 """Async client for Bureau of Meteorology weather data.
 
-Daily forecasts, observations and forecast locations come from the BoM's
-official anonymous FTP products. Hourly forecasts, warnings and forecast
-extras (extended text, UV, fire danger, sun times) come from the JSON API
-that backs the BoM app.
+Forecast Locations, Observation Stations, observations and base Précis
+Forecasts come from BoM's official anonymous FTP products. Hourly forecasts,
+Weather Warnings and daily Forecast Extras (extended text, UV, fire danger,
+sun times) come from ``api.bom.gov.au/apikey/v1``.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ from .const import (
     DEFAULT_USER_AGENT,
     FTP_FORECAST_DIR,
     FTP_LOCATIONS_PATH,
-    LEGACY_BASE_URL,
     MAX_API_RESPONSE_BYTES,
     PLACE_CACHE_TTL,
     PRECIS_PRODUCTS,
@@ -144,7 +143,6 @@ class BomClient:
         timeout: float = DEFAULT_TIMEOUT,
         user_agent: str = DEFAULT_USER_AGENT,
         api_base_url: str = API_BASE_URL,
-        legacy_base_url: str = LEGACY_BASE_URL,
     ) -> None:
         """Initialise the client.
 
@@ -157,7 +155,6 @@ class BomClient:
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._headers = {"User-Agent": user_agent, "Accept": "application/json"}
         self._api_base_url = api_base_url.rstrip("/")
-        self._legacy_base_url = legacy_base_url.rstrip("/")
         self._aac_place_cache: _TtlCache[str, ForecastGridCell] = _TtlCache(
             PLACE_CACHE_TTL
         )
@@ -288,41 +285,6 @@ class BomClient:
         astro = _parse(lambda: parse_astro(data))
         self._astro_cache.set(coord_key, astro)
         return astro
-
-    async def _legacy(self, path: str) -> Mapping[str, Any]:
-        """GET a BoM app API path and return the decoded JSON object."""
-        if self._session is None:
-            self._session = aiohttp.ClientSession()
-        try:
-            async with self._session.get(
-                f"{self._legacy_base_url}{path}",
-                headers=self._headers,
-                timeout=self._timeout,
-            ) as response:
-                if response.status == 404:
-                    raise BomNotFoundError(f"Not found: {path}", status=404)
-                if response.status == 429:
-                    raise BomRateLimitError(
-                        "Rate limited by the BoM API",
-                        status=429,
-                        retry_after=_retry_after(response.headers),
-                    )
-                if response.status >= 400:
-                    raise BomResponseError(
-                        f"Unexpected status {response.status} for {path}",
-                        status=response.status,
-                    )
-                try:
-                    data = await response.json(content_type=None)
-                except ValueError as err:
-                    raise BomParseError(f"Invalid JSON returned for {path}") from err
-        except TimeoutError as err:
-            raise BomTimeoutError(f"Timeout requesting {path}") from err
-        except aiohttp.ClientError as err:
-            raise BomConnectionError(f"Error requesting {path}: {err}") from err
-        if not isinstance(data, Mapping):
-            raise BomParseError(f"Unexpected response for {path}")
-        return data
 
     # --- Locations and stations --------------------------------------------
 

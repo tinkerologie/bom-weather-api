@@ -1,4 +1,4 @@
-"""Parsers for BoM FTP products and BoM app API responses.
+"""Parsers for BoM FTP products and ``api.bom.gov.au/apikey/v1`` JSON responses.
 
 The parsers are synchronous and side-effect free; ``BomClient`` runs the XML
 and DBF parsers in a worker thread.
@@ -329,7 +329,7 @@ def _observation(station: Element, station_id: str) -> Observation:
     )
 
 
-# --- BoM app API (JSON) ------------------------------------------------------
+# --- BoM apikey/v1 daily Forecast Extras (JSON) ------------------------------
 
 
 _EXTENDED_TEXT_KEYS: Final[tuple[str, ...]] = (
