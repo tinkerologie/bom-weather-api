@@ -8,6 +8,7 @@ import struct
 import pytest
 
 from bom_weather_api import (
+    BomParseError,
     Coordinate,
     DailyForecastDay,
     bearing_to_compass,
@@ -17,15 +18,23 @@ from bom_weather_api import (
     strip_html,
 )
 from bom_weather_api.parsers import (
+    AstroDay,
+    AstroForecast,
+    ForecastGridCell,
     _float,
     merge_legacy_daily,
+    parse_astro,
     parse_legacy_hourly,
     parse_legacy_warnings,
     parse_locations,
     parse_observation,
+    parse_place_details,
+    parse_place_search,
     parse_precis,
     parse_stations,
 )
+
+from .conftest import load_api_json
 
 AEST = timezone(timedelta(hours=10))
 
@@ -301,3 +310,266 @@ def test_parse_locations_record_handling() -> None:
         ("QLD_PT001", "Bundaberg"),
         ("QLD_PT003", "Gympie é"),
     ]
+
+
+def test_parse_place_details_fixture() -> None:
+    grid = parse_place_details(load_api_json("place_details.json"))
+    assert grid == ForecastGridCell(
+        x=689,
+        y=350,
+        timezone="Australia/Brisbane",
+        hierarchy_aacs=(
+            "QLD_PT001",
+            "QLD_ME001",
+            "QLD_ME005",
+            "QLD_ME004",
+            "QLD_PW015",
+            "QLD_FW015",
+            "QLD_MW013",
+            "AUS_FA001",
+            "QLD_FA001",
+        ),
+    )
+    # Flood, tidal, tsunami, sub_region, state, and country codes are excluded.
+    for excluded in (
+        "QLD_FL057",
+        "QLD_TP138",
+        "QLD_TW012",
+        "QLD_FA004",
+        "QLD_ST001",
+        "AUS_CO001",
+    ):
+        assert excluded not in grid.hierarchy_aacs
+
+
+def test_parse_place_details_partial_hierarchy() -> None:
+    grid = parse_place_details(
+        {
+            "place": {
+                "gridcells": {"forecast": {"x": 0, "y": 10}},
+                "timezone": "Australia/Sydney",
+                "location_hierarchy": {
+                    "coast": {"aac": None},
+                    "metropolitan": [{"aac": ""}, "not-a-dict", {"aac": "NSW_ME006"}],
+                    "region": "not-a-list-or-dict",
+                    "flood_watch_area": [{"aac": "NSW_FL049"}],
+                    "tidal_location": {"aac": "NSW_TP001"},
+                },
+            }
+        }
+    )
+    assert grid == ForecastGridCell(
+        x=0,
+        y=10,
+        timezone="Australia/Sydney",
+        hierarchy_aacs=("NSW_ME006",),
+    )
+    no_hierarchy = parse_place_details(
+        {
+            "place": {
+                "gridcells": {"forecast": {"x": 1, "y": 2}},
+                "timezone": "Australia/Perth",
+                "location_hierarchy": None,
+            }
+        }
+    )
+    assert no_hierarchy.hierarchy_aacs == ()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"place": None},
+        {"place": {"timezone": "Australia/Brisbane"}},
+        {
+            "place": {
+                "gridcells": {"forecast": {"x": True, "y": 10}},
+                "timezone": "Australia/Brisbane",
+            }
+        },
+        {
+            "place": {
+                "gridcells": {"forecast": {"x": -1, "y": 10}},
+                "timezone": "Australia/Brisbane",
+            }
+        },
+        {
+            "place": {
+                "gridcells": {"forecast": {"x": 10, "y": 1.5}},
+                "timezone": "Australia/Brisbane",
+            }
+        },
+        {
+            "place": {
+                "gridcells": {"forecast": {"x": 10, "y": 20}},
+                "timezone": "   ",
+            }
+        },
+    ],
+)
+def test_parse_place_details_malformed(payload: dict[str, object]) -> None:
+    with pytest.raises(BomParseError):
+        parse_place_details(payload)
+
+
+def test_parse_place_search_fixture() -> None:
+    grid = parse_place_search(load_api_json("place_search.json"))
+    assert grid.x == 689
+    assert grid.y == 350
+    assert grid.timezone == "Australia/Brisbane"
+    assert "QLD_PT001" in grid.hierarchy_aacs
+    assert "QLD_FW015" in grid.hierarchy_aacs
+    assert "QLD_FL057" not in grid.hierarchy_aacs
+    assert "QLD_TP138" not in grid.hierarchy_aacs
+
+
+def test_parse_place_search_prefers_coordinate_info_and_falls_back() -> None:
+    # Remote coordinate where coordinate_information grid differs from nearest place.
+    remote = parse_place_search(
+        {
+            "coordinate_information": {
+                "gridcells": {"forecast": {"x": 302, "y": 400}},
+                "timezone": "Australia/Darwin",
+            },
+            "place": {
+                "gridcells": {"forecast": {"x": 316, "y": 399}},
+                "timezone": "Australia/Darwin",
+                "location_hierarchy": {
+                    "public_district": {"aac": "NT_PW008"},
+                    "metropolitan": [{"aac": ""}],
+                },
+            },
+        }
+    )
+    assert remote == ForecastGridCell(
+        x=302,
+        y=400,
+        timezone="Australia/Darwin",
+        hierarchy_aacs=("NT_PW008",),
+    )
+
+    # Fallback to place when coordinate_information is missing.
+    fallback = parse_place_search(
+        {
+            "coordinate_information": None,
+            "place": {
+                "gridcells": {"forecast": {"x": 624, "y": 194}},
+                "timezone": "Australia/Sydney",
+            },
+        }
+    )
+    assert fallback == ForecastGridCell(
+        x=624, y=194, timezone="Australia/Sydney", hierarchy_aacs=()
+    )
+
+    # Works when place is absent and only coordinate_information is present.
+    coord_only = parse_place_search(
+        {
+            "coordinate_information": {
+                "gridcells": {"forecast": {"x": 500, "y": 250}},
+                "timezone": "Australia/Adelaide",
+            },
+            "place": None,
+        }
+    )
+    assert coord_only == ForecastGridCell(
+        x=500, y=250, timezone="Australia/Adelaide", hierarchy_aacs=()
+    )
+
+
+def test_parse_place_search_malformed() -> None:
+    with pytest.raises(BomParseError):
+        parse_place_search({"coordinate_information": {}, "place": {}})
+
+
+def test_parse_astro_fixture() -> None:
+    astro = parse_astro(load_api_json("astro.json"))
+    assert astro.timezone == "Australia/Brisbane"
+    assert len(astro.days) == 8
+    assert astro.days[date(2026, 12, 16)] == AstroDay(
+        date=date(2026, 12, 16),
+        sunrise=datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC),
+        sunset=datetime(2026, 12, 16, 8, 39, 34, tzinfo=UTC),
+    )
+    assert astro.days[date(2026, 12, 23)] == AstroDay(
+        date=date(2026, 12, 23),
+        sunrise=datetime(2026, 12, 22, 18, 50, 18, tzinfo=UTC),
+        sunset=datetime(2026, 12, 23, 8, 43, 18, tzinfo=UTC),
+    )
+
+
+def test_parse_astro_dst_and_edge_cases() -> None:
+    # Australia/Sydney switches from UTC+10 to UTC+11 on 2026-10-04.
+    astro = parse_astro(
+        {
+            "meta": {"local_timezone": "Australia/Sydney"},
+            "fcst": {
+                "daily": [
+                    "not-a-dict",
+                    {"date_utc": None},
+                    {"date_utc": "2026-10-03T00:00:00"},  # naive datetime ignored
+                    {
+                        "date_utc": "2026-10-02T14:00:00Z",
+                        "astro": {"sunrise_utc": None, "sunset_utc": None},
+                    },
+                    {
+                        "date_utc": "2026-10-04T13:00:00Z",
+                        "astro": {
+                            "sunrise_utc": "2026-10-04T19:26:00Z",
+                            "sunset_utc": "2026-10-05T08:01:00Z",
+                        },
+                    },
+                ]
+            },
+        }
+    )
+    assert astro.timezone == "Australia/Sydney"
+    assert astro.days == {
+        date(2026, 10, 3): AstroDay(date=date(2026, 10, 3), sunrise=None, sunset=None),
+        date(2026, 10, 5): AstroDay(
+            date=date(2026, 10, 5),
+            sunrise=datetime(2026, 10, 4, 19, 26, tzinfo=UTC),
+            sunset=datetime(2026, 10, 5, 8, 1, tzinfo=UTC),
+        ),
+    }
+
+    # Fallback timezone used when meta.local_timezone is missing or invalid.
+    fallback = parse_astro(
+        {
+            "meta": {"local_timezone": "Mars/Olympus"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-12-15T16:00:00Z",
+                        "astro": {"sunrise_utc": "2026-12-15T21:00:00Z"},
+                    }
+                ]
+            },
+        },
+        fallback_timezone="Australia/Perth",
+    )
+    assert fallback.timezone == "Australia/Perth"
+    assert date(2026, 12, 16) in fallback.days
+
+    # No valid timezone yields empty days instead of raising or guessing.
+    no_tz = parse_astro(
+        {
+            "meta": {},
+            "fcst": {"daily": [{"date_utc": "2026-12-15T14:00:00Z", "astro": {}}]},
+        }
+    )
+    assert no_tz == AstroForecast(timezone=None, days={})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"fcst": None},
+        {"fcst": {"daily": "not-a-list"}},
+    ],
+)
+def test_parse_astro_malformed(payload: dict[str, object]) -> None:
+    with pytest.raises(BomParseError):
+        parse_astro(payload)

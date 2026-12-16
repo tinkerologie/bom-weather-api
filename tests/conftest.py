@@ -13,7 +13,7 @@ from aiointercept import aiointercept
 import pytest
 
 from bom_weather_api import BomClient, BomNotFoundError
-from bom_weather_api.const import LEGACY_BASE_URL
+from bom_weather_api.const import API_BASE_URL, LEGACY_BASE_URL
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BRISBANE_GEOHASH = "r7hgdm"
@@ -24,6 +24,11 @@ def load_json(name: str) -> Any:
     return json.loads((FIXTURES / "legacy" / name).read_text(encoding="utf-8"))
 
 
+def load_api_json(name: str) -> Any:
+    """Load a JSON fixture captured from api.bom.gov.au/apikey/v1."""
+    return json.loads((FIXTURES / "api" / name).read_text(encoding="utf-8"))
+
+
 def ftp_file(name: str) -> bytes:
     """Load an FTP product fixture."""
     return (FIXTURES / "ftp" / name).read_bytes()
@@ -32,6 +37,11 @@ def ftp_file(name: str) -> bytes:
 def url(path: str) -> re.Pattern[str]:
     """Match a BoM app API path with any query string."""
     return re.compile(re.escape(f"{LEGACY_BASE_URL}{path}") + r"(\?.*)?$")
+
+
+def api_url(path: str) -> re.Pattern[str]:
+    """Match an apikey/v1 path with any query string."""
+    return re.compile(re.escape(f"{API_BASE_URL}{path}") + r"(\?.*)?$")
 
 
 class FakeTransport:
