@@ -89,3 +89,21 @@ COMPASS_POINTS: Final[tuple[str, ...]] = (
     "NW",
     "NNW",
 )
+
+# 3-letter BoM apikey/v1 warning type codes mapped to canonical snake_case names.
+WARNING_TYPES: Final[dict[str, str]] = {
+    "WST": "severe_thunderstorm_warning",
+    "STW": "severe_thunderstorm_warning",
+    "WSW": "severe_weather_warning",
+    "SWW": "severe_weather_warning",
+    "WFL": "flood_warning",
+    "WHW": "heatwave_warning",
+    "WMS": "marine_wind_warning",
+    "WOW": "ocean_wind_warning",
+    "WFW": "fire_weather_warning",
+    "WSG": "sheep_graziers_warning",
+}
+
+# Severity codes from /warnings/list mapped to WeatherWarning.group_type.
+WARNING_MAJOR_SEVERITIES: Final[frozenset[str]] = frozenset({"EXT", "SEV", "MAJ"})
+WARNING_MINOR_SEVERITIES: Final[frozenset[str]] = frozenset({"STD", "MIN", "MOD"})

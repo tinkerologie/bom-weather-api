@@ -8,7 +8,7 @@ model fields are optional and parsing never raises on missing values.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import html
+from html.parser import HTMLParser
 import math
 import re
 from typing import TYPE_CHECKING, Any
@@ -19,17 +19,72 @@ from .geohash import geohash_encode
 if TYPE_CHECKING:
     from datetime import date, datetime
 
-_TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _BLANK_LINES_RE = re.compile(r"\n\s*\n+")
 _EARTH_RADIUS_KM = 6371.0
+_SKIP_HTML_TAGS = frozenset({"script", "style", "svg"})
+_BLOCK_HTML_TAGS = frozenset(
+    {
+        "article",
+        "blockquote",
+        "div",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "p",
+        "section",
+        "tr",
+    }
+)
+_LINE_HTML_TAGS = frozenset({"br", "td", "th"})
+
+
+class _HtmlTextExtractor(HTMLParser):
+    """Extract plain text from HTML fragments while ignoring active elements."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _SKIP_HTML_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            if tag in _BLOCK_HTML_TAGS:
+                self._parts.append("\n\n")
+            elif tag in _LINE_HTML_TAGS:
+                self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _SKIP_HTML_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+        elif self._skip_depth == 0 and tag in _BLOCK_HTML_TAGS:
+            self._parts.append("\n\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self._parts)
 
 
 def strip_html(value: Any) -> str | None:
     """Convert a BoM HTML fragment to plain text, keeping paragraph breaks."""
     if not isinstance(value, str):
         return None
-    text = html.unescape(_TAG_RE.sub("\n", value)).replace("\xa0", " ")
+    parser = _HtmlTextExtractor()
+    parser.feed(value)
+    parser.close()
+    text = parser.text().replace("\xa0", " ")
     text = _SPACE_RE.sub(" ", text)
     lines = "\n".join(line.strip() for line in text.split("\n"))
     return _BLANK_LINES_RE.sub("\n\n", lines).strip() or None

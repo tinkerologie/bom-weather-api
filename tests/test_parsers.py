@@ -26,13 +26,14 @@ from bom_weather_api.parsers import (
     merge_legacy_daily,
     parse_astro,
     parse_hourly_forecast,
-    parse_legacy_warnings,
     parse_locations,
     parse_observation,
     parse_place_details,
     parse_place_search,
     parse_precis,
     parse_stations,
+    parse_warning_details,
+    parse_warnings,
 )
 
 from .conftest import load_api_json
@@ -115,6 +116,23 @@ def test_strip_html() -> None:
     assert (
         strip_html("<h2>Title</h2><p>One</p><p></p><p>Two</p>") == "Title\n\nOne\n\nTwo"
     )
+    assert strip_html("<p>Line 1<br>Line 2<br/>Line 3</p>") == "Line 1\nLine 2\nLine 3"
+    assert (
+        strip_html('<p>Visit <a href="https://bom.gov.au">BoM</a> &amp; stay safe.</p>')
+        == "Visit BoM & stay safe."
+    )
+    assert (
+        strip_html(
+            "<style>.x { color: red; }</style>"
+            "<script>alert('xss')</script>"
+            "<svg><g><text>Map</text></g></svg>"
+            "<p>Active warning</p>"
+            "</script>"
+        )
+        == "Active warning"
+    )
+    assert strip_html("<p>Temp &lt; 5&deg;C &amp; rising</p>") == "Temp < 5°C & rising"
+    assert strip_html("<script>only script</script>") is None
     assert strip_html("<p></p>") is None
     assert strip_html(None) is None
 
@@ -265,12 +283,6 @@ def test_parse_stations_and_observation_gaps() -> None:
     assert two.observed_at is None
     assert two.humidity is None
     assert parse_observation(OBSERVATIONS, "3") is None
-
-
-def test_parse_legacy_warnings_gaps() -> None:
-    warnings = parse_legacy_warnings({"data": [None, {"id": ""}, {"id": 5}]})
-    assert [w.id for w in warnings] == ["5"]
-    assert not warnings[0].is_cancelled
 
 
 def _dbf(records: list[bytes]) -> bytes:
@@ -933,3 +945,253 @@ def test_parse_hourly_forecast_malformed(
 ) -> None:
     with pytest.raises(BomParseError):
         parse_hourly_forecast(hourly, three_hourly)
+
+
+def test_parse_warnings_fixture() -> None:
+    warnings = parse_warnings(load_api_json("warnings_list.json"))
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning.id == "IDQ21013"
+    assert warning.type == "heatwave_warning"
+    assert warning.title == "Heatwave warning"
+    assert warning.short_title is None
+    assert warning.state == "QLD"
+    assert warning.group_type == "major"
+    assert warning.phase == "alert"
+    assert warning.issued_at == datetime(2026, 12, 15, 4, 10, 21, tzinfo=UTC)
+    assert warning.expires_at == datetime(2026, 12, 16, 10, 10, 21, tzinfo=UTC)
+    assert warning.message is None
+    assert not warning.is_cancelled
+    assert parse_warnings(load_api_json("warnings_empty.json")) == []
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("WST", "severe_thunderstorm_warning"),
+        ("STW", "severe_thunderstorm_warning"),
+        ("WSW", "severe_weather_warning"),
+        ("SWW", "severe_weather_warning"),
+        ("WFL", "flood_warning"),
+        ("WHW", "heatwave_warning"),
+        ("WMS", "marine_wind_warning"),
+        ("WOW", "ocean_wind_warning"),
+        ("WFW", "fire_weather_warning"),
+        ("WSG", "sheep_graziers_warning"),
+        ("whw", "heatwave_warning"),
+        ("WCY", "WCY"),
+        (None, None),
+    ],
+)
+def test_parse_warnings_type_mapping(code: str | None, expected: str | None) -> None:
+    warnings = parse_warnings({"warnings": [{"id": "IDQ21013", "type": code}]})
+    assert len(warnings) == 1
+    assert warnings[0].type == expected
+    assert warnings[0].short_title is None
+
+
+@pytest.mark.parametrize(
+    ("severity_code", "expected_group"),
+    [
+        (["EXT"], "major"),
+        (["SEV"], "major"),
+        (["MAJ"], "major"),
+        (["EXT", "SEV"], "major"),
+        (["STD", "SEV"], "major"),
+        (["SEV", "CAN"], "major"),
+        (["STD"], "minor"),
+        (["MIN"], "minor"),
+        (["MOD"], "minor"),
+        (["MOD", "CAN"], "minor"),
+        (["UNK"], None),
+        ([], None),
+        (None, None),
+        ("SEV", None),
+        ([None, "", "MIN"], "minor"),
+    ],
+)
+def test_parse_warnings_group_type(
+    severity_code: object, expected_group: str | None
+) -> None:
+    warnings = parse_warnings(
+        {
+            "warnings": [
+                {
+                    "id": "IDQ21013",
+                    "issue_type": "Alert",
+                    "severity_code": severity_code,
+                }
+            ]
+        }
+    )
+    assert len(warnings) == 1
+    assert warnings[0].group_type == expected_group
+
+
+def test_parse_warnings_cancellations_and_gaps() -> None:
+    warnings = parse_warnings(
+        {
+            "warnings": [
+                "not-a-dict",
+                {"id": None},
+                {"id": "   "},
+                # Excluded: issue_type starts with cancel (even with SEV severity).
+                {
+                    "id": "IDQ21001",
+                    "issue_type": "Cancellation",
+                    "severity_code": ["SEV"],
+                },
+                # Excluded: every severity code is CAN.
+                {
+                    "id": "IDQ21002",
+                    "issue_type": "Update",
+                    "severity_code": ["CAN"],
+                },
+                {
+                    "id": "IDQ21003",
+                    "issue_type": None,
+                    "severity_code": ["CAN", "can"],
+                },
+                # Retained: mixed active + CAN partial district cancellation.
+                {
+                    "id": "IDQ21004",
+                    "issue_type": "Update",
+                    "severity_code": ["SEV", "CAN"],
+                    "title": "<p>Heatwave &amp; Fire</p>",
+                },
+                # Retained: missing issue_type and empty severity list.
+                {
+                    "id": "IDQ21005",
+                    "issue_type": None,
+                    "severity_code": [],
+                },
+            ]
+        }
+    )
+    assert [w.id for w in warnings] == ["IDQ21004", "IDQ21005"]
+    assert warnings[0].phase == "update"
+    assert warnings[0].group_type == "major"
+    assert warnings[0].title == "Heatwave & Fire"
+    assert warnings[1].phase is None
+    assert warnings[1].group_type is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"warnings": None},
+        {"warnings": "not-a-list"},
+    ],
+)
+def test_parse_warnings_malformed(payload: dict[str, object]) -> None:
+    with pytest.raises(BomParseError):
+        parse_warnings(payload)
+
+
+def test_parse_warning_details_fixture() -> None:
+    details = parse_warning_details(load_api_json("warning_detail.json"))
+    assert details.id == "IDQ21013"
+    assert details.title == "Heatwave warning"
+    assert details.issued_at == datetime(2026, 12, 15, 4, 10, 21, tzinfo=UTC)
+    assert details.expires_at == datetime(2026, 12, 16, 10, 10, 21, tzinfo=UTC)
+    assert details.message is not None
+    assert details.message.startswith(
+        "Maximum temperatures in the mid thirties to low forties"
+    )
+    assert "Brisbane Metropolitan Area" in details.message
+    assert "Safety Advice:" not in details.message
+    assert "<" not in details.message
+
+
+def test_parse_warning_details_sections_dedup_and_html_stripping() -> None:
+    details = parse_warning_details(
+        {
+            "meta": {"issue_datetime_utc": "2026-12-15T04:10:21Z"},
+            "warning": {
+                "id": "IDQ21047",
+                "title": "<p>Severe Thunderstorm Warning</p><script>x()</script>",
+                "expires_datetime_utc": "2026-12-15T07:10:21Z",
+                "advice": "<p>Fallback advice not used</p>",
+                "info": [
+                    "not-a-dict",
+                    {
+                        "phase": "CAN",
+                        "severity_code": "SEV",
+                        "summary": "<p>Cancelled by phase</p>",
+                    },
+                    {
+                        "phase": "REN",
+                        "severity_code": "CAN",
+                        "summary": "<p>Cancelled by severity</p>",
+                    },
+                    {
+                        "phase": "REN",
+                        "severity_code": "SEV",
+                        "summary": "<p>Damaging winds likely.</p><style>.a{}</style>",
+                        "situation": "<p>Storm moving east.</p><svg><text>Map</text></svg>",
+                    },
+                    {
+                        "is_hazard": "false",
+                        "summary": "<p>Damaging winds likely.</p>",
+                        "situation": "<p>Heavy rainfall possible.</p>",
+                    },
+                ],
+            },
+        }
+    )
+    assert details.id == "IDQ21047"
+    assert details.title == "Severe Thunderstorm Warning"
+    assert details.message == (
+        "Damaging winds likely.\n\nStorm moving east.\n\nHeavy rainfall possible."
+    )
+
+
+def test_parse_warning_details_fallback_advice_instruction_and_ref_id() -> None:
+    details = parse_warning_details(
+        {
+            "ref": {"product": {"number": "IDN21013"}},
+            "warning": {
+                "title": "Heatwave warning",
+                "advice": "<p>Safety Advice:</p><p>Stay cool.</p>",
+                "instruction": "<p>Visit health website.</p>",
+                "info": [
+                    {"phase": "CAN", "summary": "Cancelled summary"},
+                    {"phase": "REN", "summary": None, "situation": ""},
+                ],
+            },
+        }
+    )
+    assert details.id == "IDN21013"
+    assert details.issued_at is None
+    assert details.expires_at is None
+    assert details.message == "Safety Advice:\n\nStay cool.\n\nVisit health website."
+
+    empty = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDN21014",
+                "info": None,
+                "advice": None,
+                "instruction": "   ",
+            }
+        }
+    )
+    assert empty.id == "IDN21014"
+    assert empty.title is None
+    assert empty.message is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"warning": None},
+        {"warning": "not-a-dict"},
+        {"warning": {}},
+        {"warning": {"id": "   "}, "ref": {"product": {"number": None}}},
+    ],
+)
+def test_parse_warning_details_malformed(payload: dict[str, object]) -> None:
+    with pytest.raises(BomParseError):
+        parse_warning_details(payload)

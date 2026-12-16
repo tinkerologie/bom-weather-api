@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
+from decimal import ROUND_DOWN, Decimal
 from functools import partial
 import json
 import logging
@@ -60,14 +61,14 @@ from .parsers import (
     merge_legacy_daily,
     parse_astro,
     parse_hourly_forecast,
-    parse_legacy_warning,
-    parse_legacy_warnings,
     parse_locations,
     parse_observation,
     parse_place_details,
     parse_place_search,
     parse_precis,
     parse_stations,
+    parse_warning_details,
+    parse_warnings,
 )
 
 if TYPE_CHECKING:
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _AAC_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_WARNING_ID_RE = re.compile(r"^ID[A-Z][0-9]{5}$")
 
 
 class _TtlCache[K, V]:
@@ -110,6 +112,18 @@ def _coord_cache_key(coordinate: Coordinate) -> tuple[float, float]:
     ):
         raise ValueError(f"Invalid coordinate: ({lat}, {lon})")
     return (round(lon, 3), round(lat, 3))
+
+
+def _warning_area_code(coordinate: Coordinate) -> str:
+    """Format ``lon,lat`` truncated toward zero to two decimal places."""
+    _coord_cache_key(coordinate)
+    lon = Decimal(str(coordinate.longitude)).quantize(
+        Decimal("0.01"), rounding=ROUND_DOWN
+    )
+    lat = Decimal(str(coordinate.latitude)).quantize(
+        Decimal("0.01"), rounding=ROUND_DOWN
+    )
+    return f"{lon},{lat}"
 
 
 def _state_prefix(state: str) -> str:
@@ -432,13 +446,19 @@ class BomClient:
     async def get_warnings(
         self, coordinate: Coordinate, *, details: bool = False
     ) -> list[WeatherWarning]:
-        """Return current warnings for a coordinate (BoM app API).
+        """Return active Weather Warnings for a coordinate.
 
         Cancellations are excluded. With ``details=True`` the plain-text
         message of each warning is fetched as well.
         """
-        data = await self._legacy(f"/locations/{coordinate.geohash}/warnings")
-        warnings = _parse(lambda: parse_legacy_warnings(data))
+        data = await self._api_get(
+            "/warnings/list",
+            params={
+                "area_type": "coordinate",
+                "area_code": _warning_area_code(coordinate),
+            },
+        )
+        warnings = _parse(lambda: parse_warnings(data))
         if not details or not warnings:
             return warnings
         results = await asyncio.gather(
@@ -457,9 +477,11 @@ class BomClient:
         return enriched
 
     async def get_warning(self, warning_id: str) -> WarningDetails:
-        """Return the full text of a warning (BoM app API)."""
-        data = await self._legacy(f"/warnings/{warning_id}")
-        return _parse(lambda: parse_legacy_warning(data))
+        """Return the full text of a Weather Warning."""
+        if not _WARNING_ID_RE.fullmatch(warning_id):
+            raise ValueError(f"Invalid warning ID: {warning_id}")
+        data = await self._api_get(f"/warnings/warning/{warning_id}")
+        return _parse(lambda: parse_warning_details(data))
 
 
 def _is_json_content_type(content_type: str) -> bool:
