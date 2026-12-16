@@ -11,6 +11,7 @@ integration. Python 3.12+, `src/` layout, hatchling, uv.
 - `parsers.py`: pure, synchronous parsers (DBF, précis XML, observation XML, `apikey/v1` JSON). XML is parsed with `defusedxml`.
 - `models.py`: frozen, slotted dataclasses. Every field except identifiers is optional.
 - `tests/fixtures/`: real BoM FTP responses captured on 2026-10-28 and `apikey/v1` responses captured on 2026-12-15/16 (trimmed)
+- Downstream consumer (`ha-bom-australia`): imports `bom_weather_api.parsers` directly in `tests/conftest.py` and styles warning severity in its Lovelace cards from `WeatherWarning.group_type` (`"major"` vs `"minor"`).
 
 ## Rules
 
@@ -46,4 +47,4 @@ Default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, 
 
 ### Domain docs
 
-Single-context (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/agents/domain.md`.
+Single-context (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/agents/domain.md`. Review checklist: `CODING_STANDARDS.md`.

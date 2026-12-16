@@ -88,7 +88,7 @@ known-first-party = ["bom_weather_api"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src"]
+files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
