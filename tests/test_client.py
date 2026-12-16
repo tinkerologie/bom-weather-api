@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime
+import re
 from typing import Any
 from unittest.mock import patch
 
@@ -20,15 +23,17 @@ from bom_weather_api import (
     BomTimeoutError,
     Coordinate,
     ForecastLocation,
+    WarningDetails,
     __version__,
 )
-from bom_weather_api.client import _TtlCache
+from bom_weather_api.client import _read_bounded, _TtlCache
 from bom_weather_api.const import (
     API_BASE_URL,
     ASTRO_CACHE_TTL,
     DEFAULT_USER_AGENT,
     PLACE_CACHE_TTL,
 )
+from bom_weather_api.parsers import merge_daily_extras
 
 from .conftest import (
     FakeTransport,
@@ -38,6 +43,10 @@ from .conftest import (
 )
 
 BRISBANE = Coordinate(latitude=-27.4808, longitude=153.0389)
+
+
+def _astro_url(coord: Coordinate) -> re.Pattern[str]:
+    return api_url(f"/forecasts/astro/{coord.longitude:.6f}/{coord.latitude:.6f}")
 
 
 def _brisbane_precis_dec2026() -> bytes:
@@ -170,7 +179,7 @@ async def test_get_daily_forecast(
         payload=load_api_json("texts.json"),
     )
     mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         payload=load_api_json("astro.json"),
     )
     forecast = await client.get_daily_forecast(await _brisbane(client))
@@ -239,7 +248,7 @@ async def test_get_daily_forecast_query_params_and_cache(
         repeat=True,
     )
     astro_mock = mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         payload=load_api_json("astro.json"),
     )
     location = await _brisbane(client)
@@ -275,10 +284,14 @@ async def test_get_daily_forecast_extras_unavailable(
     )
     mock_api.get(api_url("/forecasts/texts"), status=500)
     mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         status=500,
     )
-    forecast = await client.get_daily_forecast(await _brisbane(client))
+    with patch(
+        "bom_weather_api.client.merge_daily_extras", wraps=merge_daily_extras
+    ) as merge_spy:
+        forecast = await client.get_daily_forecast(await _brisbane(client))
+    assert merge_spy.call_count == 0
     assert len(forecast.days) == 7
     assert forecast.days[0].short_text == "Shower or two."
     assert forecast.days[0].extended_text is None
@@ -311,16 +324,20 @@ async def test_get_daily_forecast_partial_extras_degrade_independently(
         mock_api.get(api_url("/forecasts/texts"), payload=load_api_json("texts.json"))
     if failing == "astro":
         mock_api.get(
-            api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+            _astro_url(BRISBANE),
             status=503,
         )
     else:
         mock_api.get(
-            api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+            _astro_url(BRISBANE),
             payload=load_api_json("astro.json"),
         )
 
-    forecast = await client.get_daily_forecast(await _brisbane(client))
+    with patch(
+        "bom_weather_api.client.merge_daily_extras", wraps=merge_daily_extras
+    ) as merge_spy:
+        forecast = await client.get_daily_forecast(await _brisbane(client))
+    assert merge_spy.call_count == 2
     today = forecast.days[0]
     assert today.short_text == "Shower or two."
     assert (today.uv_index is None) is (failing == "daily")
@@ -351,7 +368,7 @@ async def test_get_daily_forecast_malformed_extras_preserves_other_extras(
         payload={"fcst": None} if malformed == "texts" else load_api_json("texts.json"),
     )
     mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         payload=load_api_json("astro.json"),
     )
     # Minimal ForecastLocation without district AACs (as constructed by HA).
@@ -383,7 +400,7 @@ async def test_get_daily_forecast_place_failure_keeps_texts_and_astro(
         api_url("/forecasts/texts"), payload=load_api_json("texts.json")
     )
     mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         payload=load_api_json("astro.json"),
     )
     forecast = await client.get_daily_forecast(await _brisbane(client))
@@ -430,7 +447,7 @@ async def test_get_daily_forecast_ftp_failure(
     )
     mock_api.get(api_url("/forecasts/texts"), status=500)
     mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         status=500,
     )
     with pytest.raises(BomConnectionError):
@@ -466,6 +483,42 @@ async def test_get_daily_forecast_location_missing(client: BomClient) -> None:
         await client.get_daily_forecast(location, extras=False)
 
 
+async def test_get_daily_forecast_state_validation_and_case(
+    client: BomClient,
+) -> None:
+    bad_state = ForecastLocation(
+        aac="XX_PT001", name="Unknown", state="XX", coordinate=BRISBANE
+    )
+    with pytest.raises(ValueError, match="Unknown state: XX"):
+        await client.get_daily_forecast(bad_state, extras=False)
+
+    lower_state = ForecastLocation(
+        aac="qld_pt999", name="Lowercase", state="qld", coordinate=BRISBANE
+    )
+    with pytest.raises(BomParseError, match="Location qld_pt999 not found"):
+        await client.get_daily_forecast(lower_state, extras=False)
+
+
+async def test_get_daily_forecast_astro_uses_fallback_timezone(
+    client: BomClient, transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    transport.files["/anon/gen/fwo/IDQ11295.xml"] = _brisbane_precis_dec2026()
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/daily/689/350"), payload=load_api_json("daily.json")
+    )
+    mock_api.get(api_url("/forecasts/texts"), payload=load_api_json("texts.json"))
+    astro_no_tz = load_api_json("astro.json")
+    astro_no_tz["meta"] = {}
+    mock_api.get(_astro_url(BRISBANE), payload=astro_no_tz)
+    forecast = await client.get_daily_forecast(await _brisbane(client))
+    assert forecast.days[0].sunrise == datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC)
+    assert forecast.days[0].sunset == datetime(2026, 12, 16, 8, 39, 34, tzinfo=UTC)
+
+
 async def test_get_hourly_forecast(client: BomClient, mock_api: aiointercept) -> None:
     search_mock = mock_api.get(
         api_url("/locations/places/search"),
@@ -482,7 +535,7 @@ async def test_get_hourly_forecast(client: BomClient, mock_api: aiointercept) ->
         repeat=True,
     )
     astro_mock = mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         payload=load_api_json("astro.json"),
     )
 
@@ -542,12 +595,33 @@ async def test_get_hourly_forecast_astro_unavailable(
         payload=load_api_json("3hourly.json"),
     )
     mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         status=503,
     )
     forecast = await client.get_hourly_forecast(BRISBANE)
     assert len(forecast.hours) == 8
     assert all(hour.is_night is None for hour in forecast.hours)
+
+
+async def test_get_hourly_forecast_astro_uses_fallback_timezone(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    mock_api.get(
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/1hourly/689/350"), payload=load_api_json("1hourly.json")
+    )
+    mock_api.get(
+        api_url("/forecasts/3hourly/689/350"), payload=load_api_json("3hourly.json")
+    )
+    astro_no_tz = load_api_json("astro.json")
+    astro_no_tz["meta"] = {}
+    mock_api.get(_astro_url(BRISBANE), payload=astro_no_tz)
+    forecast = await client.get_hourly_forecast(BRISBANE)
+    assert forecast.hours[0].is_night is False
+    assert any(hour.is_night for hour in forecast.hours)
 
 
 @pytest.mark.parametrize(
@@ -570,7 +644,7 @@ async def test_get_hourly_forecast_endpoint_errors(
         else:
             mock_api.get(api_url(path), payload=load_api_json(fixture))
     mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         payload=load_api_json("astro.json"),
     )
     with pytest.raises(BomResponseError):
@@ -724,6 +798,58 @@ async def test_get_warnings_details_unexpected_error(
         await client.get_warnings(BRISBANE, details=True)
 
 
+async def test_get_warnings_details_skips_invalid_upstream_id(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    mock_api.get(
+        api_url("/warnings/list"),
+        payload={
+            "warnings": [
+                {"id": "IDQ21013", "type": "WHW", "issue_type": "Alert"},
+                {"id": "QLD_RC170_IDQ20829", "type": "WFL", "issue_type": "Update"},
+                {"id": "../evil", "type": "WST", "issue_type": "Alert"},
+            ]
+        },
+    )
+    valid_mock = mock_api.get(
+        api_url("/warnings/warning/IDQ21013"),
+        payload=load_api_json("warning_detail.json"),
+    )
+    warnings = await client.get_warnings(BRISBANE, details=True)
+    assert [w.id for w in warnings] == ["IDQ21013", "QLD_RC170_IDQ20829", "../evil"]
+    assert warnings[0].message is not None
+    assert warnings[1].message is None
+    assert warnings[2].message is None
+    assert valid_mock.call_count == 1
+
+
+async def test_get_warnings_details_bounds_concurrency(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    ids = [f"IDQ2100{i}" for i in range(8)]
+    mock_api.get(
+        api_url("/warnings/list"),
+        payload={"warnings": [{"id": wid, "issue_type": "Alert"} for wid in ids]},
+    )
+    in_flight = 0
+    max_in_flight = 0
+
+    async def fake_get_warning(warning_id: str) -> WarningDetails:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            return WarningDetails(id=warning_id, message=f"msg-{warning_id}")
+        finally:
+            in_flight -= 1
+
+    with patch.object(client, "get_warning", side_effect=fake_get_warning):
+        warnings = await client.get_warnings(BRISBANE, details=True)
+    assert max_in_flight == 5
+    assert [w.message for w in warnings] == [f"msg-{wid}" for wid in ids]
+
+
 async def test_get_warnings_invalid_coordinate(
     client: BomClient, mock_api: aiointercept
 ) -> None:
@@ -854,7 +980,7 @@ async def test_unexpected_response_shape(
     mock_api.get(api_url("/forecasts/1hourly/689/350"), payload={"fcst": []})
     mock_api.get(api_url("/forecasts/3hourly/689/350"), payload={"fcst": []})
     mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         payload=load_api_json("astro.json"),
     )
     with (
@@ -976,6 +1102,9 @@ async def test_api_get_rate_limit(client: BomClient, mock_api: aiointercept) -> 
         ({"exception": True}, BomConnectionError),
         ({"body": "<html>not json"}, BomParseError),
         ({"body": b"\xff\xfe"}, BomParseError),
+        ({"body": '{"a": NaN}'}, BomParseError),
+        ({"body": '{"a": Infinity}'}, BomParseError),
+        ({"body": '{"a": -Infinity}'}, BomParseError),
         ({"payload": ["not", "an", "object"]}, BomParseError),
     ],
 )
@@ -990,6 +1119,20 @@ async def test_api_get_errors(
         await client._api_get("/err")
 
 
+async def test_api_get_json_recursion_error(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    mock_api.get(api_url("/deep"), body="{}")
+    with (
+        patch(
+            "bom_weather_api.client.json.loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ),
+        pytest.raises(BomParseError, match="Invalid JSON"),
+    ):
+        await client._api_get("/deep")
+
+
 async def test_api_get_timeout(client: BomClient) -> None:
     with (
         patch.object(aiohttp.ClientSession, "get", side_effect=TimeoutError),
@@ -1001,12 +1144,52 @@ async def test_api_get_timeout(client: BomClient) -> None:
 async def test_api_get_response_size_limit(
     client: BomClient, mock_api: aiointercept
 ) -> None:
-    mock_api.get(api_url("/huge"), body="{" + "a" * 200 + "}")
+    body = "{" + "a" * 200 + "}"
+    mock_api.get(
+        api_url("/huge"),
+        body=body,
+        headers={"Content-Length": str(len(body))},
+    )
     with (
         patch("bom_weather_api.client.MAX_API_RESPONSE_BYTES", 64),
         pytest.raises(BomParseError, match="Response too large"),
     ):
         await client._api_get("/huge")
+
+
+async def test_read_bounded_streaming_and_zero_copy() -> None:
+    class FakeContent:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+            self.consumed = 0
+
+        async def iter_chunked(self, _size: int) -> AsyncIterator[bytes]:
+            for chunk in self._chunks:
+                self.consumed += 1
+                yield chunk
+
+    class FakeResponse:
+        def __init__(self, chunks: list[bytes], content_length: int | None) -> None:
+            self.content = FakeContent(chunks)
+            self.content_length = content_length
+
+    # Content-Length fast-fail never consumes response stream.
+    too_large_header = FakeResponse([b"{}"], content_length=100)
+    with pytest.raises(BomParseError, match="Response too large"):
+        await _read_bounded(too_large_header, 64, "/huge")  # type: ignore[arg-type]
+    assert too_large_header.content.consumed == 0
+
+    # Chunked/unknown Content-Length stops before exceeding max_bytes.
+    streaming_overflow = FakeResponse([b"a" * 40, b"b" * 30, b"c" * 10], None)
+    with pytest.raises(BomParseError, match="Response too large"):
+        await _read_bounded(streaming_overflow, 64, "/stream")  # type: ignore[arg-type]
+    assert streaming_overflow.content.consumed == 2
+
+    # Valid response returns bytearray without extra copy.
+    ok_response = FakeResponse([b'{"ok":', b" true}"], content_length=12)
+    raw = await _read_bounded(ok_response, 64, "/ok")  # type: ignore[arg-type]
+    assert isinstance(raw, bytearray)
+    assert raw == bytearray(b'{"ok": true}')
 
 
 async def test_api_get_repeated_query_params(
@@ -1122,7 +1305,7 @@ async def test_resolve_location_does_not_fallback_on_waf_html_404(
     assert search_mock.call_count == 0
 
 
-@pytest.mark.parametrize("bad_aac", ["", "../evil", "QLD/PT001", "QLD PT001"])
+@pytest.mark.parametrize("bad_aac", ["", "../evil", "QLD/PT001", "QLD PT001", "A" * 33])
 async def test_resolve_location_rejects_invalid_aac(
     client: BomClient, bad_aac: str
 ) -> None:
@@ -1180,7 +1363,7 @@ async def test_get_astro_and_15m_cache(
     client: BomClient, mock_api: aiointercept
 ) -> None:
     astro_mock = mock_api.get(
-        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        _astro_url(BRISBANE),
         payload=load_api_json("astro.json"),
         repeat=True,
     )
@@ -1200,21 +1383,51 @@ async def test_get_astro_and_15m_cache(
         # Expires at 15 minutes.
         now += 1
         astro_nearby_mock = mock_api.get(
-            api_url(f"/forecasts/astro/{nearby.longitude}/{nearby.latitude}"),
+            _astro_url(nearby),
             payload=load_api_json("astro.json"),
         )
         assert await client._get_astro(nearby) == astro
         assert astro_nearby_mock.call_count == 1
 
+    # Formats small coordinates cleanly without scientific notation.
+    sci_coord = Coordinate(latitude=1e-05, longitude=153.0)
+    sci_mock = mock_api.get(
+        api_url("/forecasts/astro/153.000000/0.000010"),
+        payload=load_api_json("astro.json"),
+    )
+    await client._get_astro(sci_coord)
+    assert sci_mock.call_count == 1
+
 
 def test_ttl_cache_bounds_entries() -> None:
+    now = 100.0
     cache: _TtlCache[str, int] = _TtlCache(ttl=60.0, max_entries=2)
-    cache.set("a", 1)
-    cache.set("b", 2)
-    cache.set("a", 10)  # Updating existing key does not evict.
-    assert cache.get("a") == 10
-    assert cache.get("b") == 2
-    cache.set("c", 3)  # Exceeding max_entries evicts oldest ("a").
-    assert cache.get("a") is None
-    assert cache.get("b") == 2
-    assert cache.get("c") == 3
+    with patch("bom_weather_api.client.time.monotonic", side_effect=lambda: now):
+        cache.set("a", 1)
+        now += 10.0
+        cache.set("b", 2)
+        now += 10.0
+        # Refreshing existing key moves it to the back (newest expiry).
+        cache.set("a", 10)
+        assert cache.get("a") == 10
+        assert cache.get("b") == 2
+        # Exceeding max_entries evicts oldest live entry ("b"), keeping refreshed "a".
+        now += 10.0
+        cache.set("c", 3)
+        assert cache.get("b") is None
+        assert cache.get("a") == 10
+        assert cache.get("c") == 3
+
+        # At capacity with one expired entry at front: purges expired, keeps live "c".
+        now = 185.0  # "a" expired at 180.0; "c" expires at 190.0 (live)
+        cache.set("d", 4)
+        assert cache.get("a") is None
+        assert cache.get("c") == 3
+        assert cache.get("d") == 4
+
+        # At capacity with all entries expired: purges all expired entries cleanly.
+        now = 300.0
+        cache.set("e", 5)
+        assert cache.get("c") is None
+        assert cache.get("d") is None
+        assert cache.get("e") == 5

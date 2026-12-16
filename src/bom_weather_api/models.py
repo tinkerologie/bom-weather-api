@@ -52,12 +52,12 @@ class _HtmlTextExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._parts: list[str] = []
-        self._skip_depth = 0
+        self._skip_stack: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _SKIP_HTML_TAGS:
-            self._skip_depth += 1
-        elif self._skip_depth == 0:
+            self._skip_stack.append(tag)
+        elif not self._skip_stack:
             if tag in _BLOCK_HTML_TAGS:
                 self._parts.append("\n\n")
             elif tag in _LINE_HTML_TAGS:
@@ -65,12 +65,13 @@ class _HtmlTextExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIP_HTML_TAGS:
-            self._skip_depth = max(0, self._skip_depth - 1)
-        elif self._skip_depth == 0 and tag in _BLOCK_HTML_TAGS:
+            if self._skip_stack and self._skip_stack[-1] == tag:
+                self._skip_stack.pop()
+        elif not self._skip_stack and tag in _BLOCK_HTML_TAGS:
             self._parts.append("\n\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0:
+        if not self._skip_stack:
             self._parts.append(data)
 
     def text(self) -> str:
@@ -92,7 +93,7 @@ def strip_html(value: Any) -> str | None:
 
 def bearing_to_compass(bearing: float | None) -> str | None:
     """Convert a bearing in degrees to a 16-point compass direction."""
-    if bearing is None:
+    if bearing is None or not math.isfinite(bearing):
         return None
     return COMPASS_POINTS[int((bearing % 360 + 11.25) // 22.5) % 16]
 

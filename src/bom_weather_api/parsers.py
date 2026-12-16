@@ -57,7 +57,7 @@ def _float(value: Any, ndigits: int | None = None) -> float | None:
             value = float(value)
         except ValueError:
             return None
-    if not isinstance(value, int | float) or value != value:  # noqa: PLR0124 (NaN)
+    if not isinstance(value, int | float) or not math.isfinite(value):
         return None
     return round(float(value), ndigits) if ndigits is not None else float(value)
 
@@ -360,6 +360,11 @@ def _first_str(mapping: Any, keys: tuple[str, ...]) -> str | None:
     return None
 
 
+def _uv_index(value: Any) -> float | None:
+    uv = _float(value, 1)
+    return uv if uv is not None and uv >= 0 else None
+
+
 def _uv_category_from_index(uv_index: float | None) -> str | None:
     if uv_index is None:
         return None
@@ -430,12 +435,7 @@ def merge_daily_extras(
         updates: dict[str, Any] = {}
         if (daily_entry := daily_by_date.get(day.date)) is not None:
             radiation = _get(daily_entry, "atm", "surf_air", "radiation")
-            raw_uv = _float(_get(radiation, "uv_clear_sky_max_code"), 1)
-            uv_index = (
-                raw_uv
-                if raw_uv is not None and math.isfinite(raw_uv) and raw_uv >= 0
-                else None
-            )
+            uv_index = _uv_index(_get(radiation, "uv_clear_sky_max_code"))
             updates.update(
                 uv_index=uv_index,
                 uv_category=_uv_category_from_index(uv_index),
@@ -690,27 +690,39 @@ def _match_bucket(
     return None
 
 
-def _is_night(
-    when: datetime,
+def _valid_sun_windows(
     astro: AstroForecast | None,
     tz: ZoneInfo | None,
-) -> bool | None:
+) -> dict[date, tuple[datetime, datetime]]:
     if astro is None or tz is None:
+        return {}
+    windows: dict[date, tuple[datetime, datetime]] = {}
+    for local_date, day in astro.days.items():
+        if (
+            day.sunrise is not None
+            and day.sunset is not None
+            and day.sunrise.tzinfo is not None
+            and day.sunset.tzinfo is not None
+            and day.sunrise < day.sunset
+            and day.sunrise.astimezone(tz).date() == local_date
+            and day.sunset.astimezone(tz).date() == local_date
+        ):
+            windows[local_date] = (day.sunrise, day.sunset)
+    return windows
+
+
+def _is_night(
+    when: datetime,
+    sun_windows: Mapping[date, tuple[datetime, datetime]],
+    tz: ZoneInfo | None,
+) -> bool | None:
+    if tz is None or not sun_windows:
         return None
-    local_date = when.astimezone(tz).date()
-    day = astro.days.get(local_date)
-    if (
-        day is None
-        or day.sunrise is None
-        or day.sunset is None
-        or day.sunrise.tzinfo is None
-        or day.sunset.tzinfo is None
-        or day.sunrise >= day.sunset
-        or day.sunrise.astimezone(tz).date() != local_date
-        or day.sunset.astimezone(tz).date() != local_date
-    ):
+    window = sun_windows.get(when.astimezone(tz).date())
+    if window is None:
         return None
-    return when < day.sunrise or when >= day.sunset
+    sunrise, sunset = window
+    return when < sunrise or when >= sunset
 
 
 def _has_hourly_atmosphere(point: HourlyForecastPoint) -> bool:
@@ -747,6 +759,7 @@ def parse_hourly_forecast(
         fallback_timezone,
         astro.timezone if astro is not None else None,
     )
+    sun_windows = _valid_sun_windows(astro, tz)
 
     hours: list[HourlyForecastPoint] = []
     for day in fcst:
@@ -781,13 +794,13 @@ def parse_hourly_forecast(
                     rain_amount_max=(
                         bucket.rain_amount_max if bucket is not None else None
                     ),
-                    uv_index=_float(
-                        _get(surf_air, "radiation", "uv_clear_sky_code"), 1
+                    uv_index=_uv_index(
+                        _get(surf_air, "radiation", "uv_clear_sky_code")
                     ),
                     icon_descriptor=(
                         bucket.icon_descriptor if bucket is not None else None
                     ),
-                    is_night=_is_night(when, astro, tz),
+                    is_night=_is_night(when, sun_windows, tz),
                 )
             )
 
