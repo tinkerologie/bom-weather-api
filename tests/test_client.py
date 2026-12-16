@@ -470,28 +470,136 @@ async def test_get_daily_forecast_location_missing(client: BomClient) -> None:
 
 
 async def test_get_hourly_forecast(client: BomClient, mock_api: aiointercept) -> None:
+    search_mock = mock_api.get(
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+    )
+    hourly_mock = mock_api.get(
+        api_url("/forecasts/1hourly/689/350"),
+        payload=load_api_json("1hourly.json"),
+        repeat=True,
+    )
+    three_hourly_mock = mock_api.get(
+        api_url("/forecasts/3hourly/689/350"),
+        payload=load_api_json("3hourly.json"),
+        repeat=True,
+    )
+    astro_mock = mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        payload=load_api_json("astro.json"),
+    )
+
+    forecast = await client.get_hourly_forecast(BRISBANE)
+    assert forecast.issued_at == datetime(2026, 12, 15, 23, 50, 1, tzinfo=UTC)
+    assert len(forecast.hours) == 8
+    first = forecast.hours[0]
+    assert first.time == datetime(2026, 12, 15, 23, 0, tzinfo=UTC)
+    assert first.temperature == 30.4
+    assert first.apparent_temperature == 32.7
+    assert first.dew_point == 20.2
+    assert first.humidity == 55
+    assert first.wind_speed == 7.6
+    assert first.wind_gust == 14.8
+    assert first.wind_direction == "NNW"
+    assert first.wind_bearing == 329.8
+    assert first.rain_chance == 2
+    assert first.rain_amount_min is None
+    assert first.rain_amount_max == 0.0
+    assert first.uv_index == 8.1
+    assert first.icon_descriptor == "mostly_sunny"
+    assert first.is_night is False
+    assert forecast.hours[2].rain_amount_max == 0.6
+    assert any(hour.is_night for hour in forecast.hours)
+
+    # Verify timezone query param passed to both 1hourly and 3hourly.
+    for path in ("/forecasts/1hourly/689/350", "/forecasts/3hourly/689/350"):
+        matching = [
+            call
+            for calls in mock_api.requests.values()
+            for call in calls
+            if call.path.endswith(path)
+        ]
+        assert matching[0].kwargs["query"]["timezone"] == ["Australia/Brisbane"]
+
+    # Second call reuses cached place grid cell and cached astro forecast.
+    await client.get_hourly_forecast(BRISBANE)
+    assert search_mock.call_count == 1
+    assert astro_mock.call_count == 1
+    assert hourly_mock.call_count == 2
+    assert three_hourly_mock.call_count == 2
+
+
+async def test_get_hourly_forecast_astro_unavailable(
+    client: BomClient, mock_api: aiointercept
+) -> None:
     mock_api.get(
-        url(f"/locations/{BRISBANE_GEOHASH}/forecasts/hourly"),
-        payload=load_json("hourly.json"),
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/1hourly/689/350"),
+        payload=load_api_json("1hourly.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/3hourly/689/350"),
+        payload=load_api_json("3hourly.json"),
+    )
+    mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        status=503,
     )
     forecast = await client.get_hourly_forecast(BRISBANE)
-    assert len(forecast.hours) == 73
-    first = forecast.hours[0]
-    assert first.time == datetime(2026, 10, 28, 1, 0, tzinfo=UTC)
-    assert first.temperature == 27.0
-    assert first.apparent_temperature == 28.0
-    assert first.dew_point == 16.0
-    assert first.humidity == 50
-    assert first.wind_speed == 9.0
-    assert first.wind_gust == 17.0
-    assert first.wind_direction == "WSW"
-    assert first.wind_bearing == 247.5
-    assert first.rain_chance == 30
-    assert first.rain_amount_max == 1.0
-    assert first.uv_index == 11.0
-    assert first.icon_descriptor == "shower"
-    assert first.is_night is False
-    assert any(hour.is_night for hour in forecast.hours)
+    assert len(forecast.hours) == 8
+    assert all(hour.is_night is None for hour in forecast.hours)
+
+
+@pytest.mark.parametrize(
+    "failing_path",
+    ["/forecasts/1hourly/689/350", "/forecasts/3hourly/689/350"],
+)
+async def test_get_hourly_forecast_endpoint_errors(
+    client: BomClient, mock_api: aiointercept, failing_path: str
+) -> None:
+    mock_api.get(
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+    )
+    for path, fixture in (
+        ("/forecasts/1hourly/689/350", "1hourly.json"),
+        ("/forecasts/3hourly/689/350", "3hourly.json"),
+    ):
+        if path == failing_path:
+            mock_api.get(api_url(path), status=503)
+        else:
+            mock_api.get(api_url(path), payload=load_api_json(fixture))
+    mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        payload=load_api_json("astro.json"),
+    )
+    with pytest.raises(BomResponseError):
+        await client.get_hourly_forecast(BRISBANE)
+
+
+async def test_get_hourly_forecast_astro_unexpected_error(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    mock_api.get(
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/1hourly/689/350"),
+        payload=load_api_json("1hourly.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/3hourly/689/350"),
+        payload=load_api_json("3hourly.json"),
+    )
+    with (
+        patch.object(client, "_get_astro", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError),
+    ):
+        await client.get_hourly_forecast(BRISBANE)
 
 
 async def test_get_warnings(client: BomClient, mock_api: aiointercept) -> None:
@@ -577,9 +685,9 @@ async def test_legacy_errors(
     kwargs: dict[str, Any],
     error: type[Exception],
 ) -> None:
-    mock_api.get(url(f"/locations/{BRISBANE_GEOHASH}/forecasts/hourly"), **kwargs)
+    mock_api.get(url("/test"), **kwargs)
     with pytest.raises(error):
-        await client.get_hourly_forecast(BRISBANE)
+        await client._legacy("/test")
 
 
 async def test_legacy_timeout(client: BomClient) -> None:
@@ -587,7 +695,7 @@ async def test_legacy_timeout(client: BomClient) -> None:
         patch.object(aiohttp.ClientSession, "get", side_effect=TimeoutError),
         pytest.raises(BomTimeoutError),
     ):
-        await client.get_hourly_forecast(BRISBANE)
+        await client._legacy("/test")
 
 
 async def test_rate_limit(client: BomClient, mock_api: aiointercept) -> None:
@@ -640,11 +748,18 @@ async def test_unexpected_response_shape(
 ) -> None:
     """Parser failures on unexpected shapes surface as BomParseError."""
     mock_api.get(
-        url(f"/locations/{BRISBANE_GEOHASH}/forecasts/hourly"), payload={"data": []}
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+    )
+    mock_api.get(api_url("/forecasts/1hourly/689/350"), payload={"fcst": []})
+    mock_api.get(api_url("/forecasts/3hourly/689/350"), payload={"fcst": []})
+    mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        payload=load_api_json("astro.json"),
     )
     with (
         patch(
-            "bom_weather_api.client.parse_legacy_hourly", side_effect=KeyError("time")
+            "bom_weather_api.client.parse_hourly_forecast", side_effect=KeyError("time")
         ),
         pytest.raises(BomParseError, match="Unexpected response format"),
     ):
