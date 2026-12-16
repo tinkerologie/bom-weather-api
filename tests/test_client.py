@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from typing import Any
 from unittest.mock import patch
 
 import aiohttp
@@ -19,9 +20,24 @@ from bom_weather_api import (
     BomTimeoutError,
     Coordinate,
     ForecastLocation,
+    __version__,
+)
+from bom_weather_api.client import _TtlCache
+from bom_weather_api.const import (
+    API_BASE_URL,
+    ASTRO_CACHE_TTL,
+    DEFAULT_USER_AGENT,
+    PLACE_CACHE_TTL,
 )
 
-from .conftest import BRISBANE_GEOHASH, FakeTransport, load_json, url
+from .conftest import (
+    BRISBANE_GEOHASH,
+    FakeTransport,
+    api_url,
+    load_api_json,
+    load_json,
+    url,
+)
 
 BRISBANE = Coordinate(latitude=-27.4808, longitude=153.0389)
 
@@ -308,7 +324,10 @@ async def test_get_warning_invalid(client: BomClient, mock_api: aiointercept) ->
     ],
 )
 async def test_legacy_errors(
-    client: BomClient, mock_api: aiointercept, kwargs: dict, error: type[Exception]
+    client: BomClient,
+    mock_api: aiointercept,
+    kwargs: dict[str, Any],
+    error: type[Exception],
 ) -> None:
     mock_api.get(url(f"/locations/{BRISBANE_GEOHASH}/forecasts/hourly"), **kwargs)
     with pytest.raises(error):
@@ -382,3 +401,357 @@ async def test_unexpected_response_shape(
         pytest.raises(BomParseError, match="Unexpected response format"),
     ):
         await client.get_hourly_forecast(BRISBANE)
+
+
+async def test_api_default_headers_and_custom_base_url(
+    transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    expected_ua = f"bom-weather-api/{__version__}"
+    assert API_BASE_URL == "https://api.bom.gov.au/apikey/v1"
+    assert expected_ua == DEFAULT_USER_AGENT
+    assert "http" not in DEFAULT_USER_AGENT
+    assert "+" not in DEFAULT_USER_AGENT
+
+    mock_api.get(api_url("/ping"), payload={"ok": True})
+    async with BomClient(transport=transport) as owned_client:
+        result = await owned_client._api_get("/ping")
+        assert result == {"ok": True}
+        session = owned_client._session
+        assert session is not None
+    assert session.closed
+
+    ((_, calls),) = mock_api.requests.items()
+    headers = calls[0].headers
+    assert headers["User-Agent"] == f"bom-weather-api/{__version__}"
+    assert headers["Accept"] == "application/json"
+    assert "Origin" not in headers
+    assert "Referer" not in headers
+
+    custom_base = "https://custom.bom.example/apikey/v1"
+    mock_api.get(f"{custom_base}/ping", payload={"custom": True})
+    async with (
+        aiohttp.ClientSession() as session,
+        BomClient(
+            session, transport=transport, api_base_url=f"{custom_base}/"
+        ) as custom_client,
+    ):
+        assert await custom_client._api_get("/ping") == {"custom": True}
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/json", "application/json; charset=utf-8", "application/problem+json"],
+)
+async def test_api_get_json_404_raises_not_found(
+    client: BomClient, mock_api: aiointercept, content_type: str
+) -> None:
+    mock_api.get(
+        api_url("/missing"),
+        status=404,
+        body='{"errors":[{"code":"DMP-E-S0003"}]}',
+        headers={"Content-Type": content_type},
+    )
+    with pytest.raises(BomNotFoundError) as exc:
+        await client._api_get("/missing")
+    assert exc.value.status == 404
+
+
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        ("<html><body>Access Denied</body></html>", {"Content-Type": "text/html"}),
+        ("not found", {"Content-Type": "text/plain; charset=utf-8"}),
+        ("", {"Content-Type": "application/octet-stream"}),
+    ],
+)
+async def test_api_get_waf_non_json_404_raises_response_error(
+    client: BomClient,
+    mock_api: aiointercept,
+    body: str,
+    headers: dict[str, str],
+) -> None:
+    mock_api.get(api_url("/blocked"), status=404, body=body, headers=headers)
+    with pytest.raises(BomResponseError) as exc:
+        await client._api_get("/blocked")
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 404
+
+
+async def test_api_get_does_not_follow_redirects(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    redirect_target = mock_api.get(api_url("/redirected"), payload={"ok": True})
+    mock_api.get(
+        api_url("/moved"),
+        status=302,
+        headers={"Location": f"{API_BASE_URL}/redirected"},
+    )
+    with pytest.raises(BomResponseError) as exc:
+        await client._api_get("/moved")
+    assert exc.value.status == 302
+    assert redirect_target.call_count == 0
+
+
+async def test_api_get_rate_limit(client: BomClient, mock_api: aiointercept) -> None:
+    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": "90"})
+    with pytest.raises(BomRateLimitError) as exc:
+        await client._api_get("/limited")
+    assert exc.value.status == 429
+    assert exc.value.retry_after == 90
+
+    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": "bad"})
+    with pytest.raises(BomRateLimitError) as exc:
+        await client._api_get("/limited")
+    assert exc.value.retry_after is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"status": 503}, BomResponseError),
+        ({"status": 400}, BomResponseError),
+        ({"exception": True}, BomConnectionError),
+        ({"body": "<html>not json"}, BomParseError),
+        ({"body": b"\xff\xfe"}, BomParseError),
+        ({"payload": ["not", "an", "object"]}, BomParseError),
+    ],
+)
+async def test_api_get_errors(
+    client: BomClient,
+    mock_api: aiointercept,
+    kwargs: dict[str, Any],
+    error: type[Exception],
+) -> None:
+    mock_api.get(api_url("/err"), **kwargs)
+    with pytest.raises(error):
+        await client._api_get("/err")
+
+
+async def test_api_get_timeout(client: BomClient) -> None:
+    with (
+        patch.object(aiohttp.ClientSession, "get", side_effect=TimeoutError),
+        pytest.raises(BomTimeoutError),
+    ):
+        await client._api_get("/slow")
+
+
+async def test_api_get_response_size_limit(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    mock_api.get(api_url("/huge"), body="{" + "a" * 200 + "}")
+    with (
+        patch("bom_weather_api.client.MAX_API_RESPONSE_BYTES", 64),
+        pytest.raises(BomParseError, match="Response too large"),
+    ):
+        await client._api_get("/huge")
+
+
+async def test_api_get_repeated_query_params(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    mock_api.get(api_url("/forecasts/texts"), payload={"fcst": {}})
+    result = await client._api_get(
+        "/forecasts/texts",
+        params=[
+            ("aac", "QLD_PT001"),
+            ("aac", "QLD_FW015"),
+            ("timezone", "Australia/Brisbane"),
+        ],
+    )
+    assert result == {"fcst": {}}
+    ((_, calls),) = mock_api.requests.items()
+    assert calls[0].kwargs["query"] == {
+        "aac": ["QLD_PT001", "QLD_FW015"],
+        "timezone": ["Australia/Brisbane"],
+    }
+
+
+async def test_resolve_location_and_24h_cache(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    location = await _brisbane(client)
+    details_mock = mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+        repeat=True,
+    )
+    now = 1_000.0
+    with patch("bom_weather_api.client.time.monotonic", side_effect=lambda: now):
+        grid = await client._resolve_location(location)
+        assert (grid.x, grid.y) == (689, 350)
+        assert grid.timezone == "Australia/Brisbane"
+        assert "QLD_PT001" in grid.hierarchy_aacs
+        assert "QLD_FW015" in grid.hierarchy_aacs
+        assert details_mock.call_count == 1
+
+        # Cached by AAC and warmed in the coordinate cache within 24 hours.
+        now += PLACE_CACHE_TTL - 1
+        assert await client._resolve_location(location) == grid
+        assert await client._resolve_coordinate(location.coordinate) == grid
+        assert details_mock.call_count == 1
+
+        # Expires at 24h monotonic TTL.
+        now += 1
+        assert await client._resolve_location(location) == grid
+        assert details_mock.call_count == 2
+
+
+async def test_resolve_location_falls_back_to_coordinate_search_on_json_404(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    location = ForecastLocation(
+        aac="QLD_PT999",
+        name="Fallback Town",
+        state="QLD",
+        coordinate=BRISBANE,
+    )
+    details_mock = mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt999"),
+        status=404,
+        body='{"errors":[{"code":"DMP-E-S0003"}]}',
+        headers={"Content-Type": "application/json"},
+    )
+    search_mock = mock_api.get(
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+    )
+    grid = await client._resolve_location(location)
+    assert (grid.x, grid.y) == (689, 350)
+    assert grid.timezone == "Australia/Brisbane"
+    assert details_mock.call_count == 1
+    assert search_mock.call_count == 1
+
+    # Verify double-quoted "lon,lat" coordinate parameter.
+    search_calls = [
+        call
+        for calls in mock_api.requests.values()
+        for call in calls
+        if call.path.endswith("/locations/places/search")
+    ]
+    assert search_calls[0].kwargs["query"]["coordinate"] == [
+        f'"{BRISBANE.longitude},{BRISBANE.latitude}"'
+    ]
+
+    # Subsequent call hits AAC cache without another HTTP request.
+    assert await client._resolve_location(location) == grid
+    assert details_mock.call_count == 1
+    assert search_mock.call_count == 1
+
+
+async def test_resolve_location_does_not_fallback_on_waf_html_404(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    location = await _brisbane(client)
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        status=404,
+        body="<html>Access blocked</html>",
+        headers={"Content-Type": "text/html"},
+    )
+    search_mock = mock_api.get(
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+    )
+    with pytest.raises(BomResponseError) as exc:
+        await client._resolve_location(location)
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 404
+    assert search_mock.call_count == 0
+
+
+@pytest.mark.parametrize("bad_aac", ["", "../evil", "QLD/PT001", "QLD PT001"])
+async def test_resolve_location_rejects_invalid_aac(
+    client: BomClient, bad_aac: str
+) -> None:
+    location = ForecastLocation(
+        aac=bad_aac, name="Bad", state="QLD", coordinate=BRISBANE
+    )
+    with pytest.raises(ValueError, match="Invalid AAC"):
+        await client._resolve_location(location)
+
+
+async def test_resolve_coordinate_single_request_and_3dp_cache(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    search_mock = mock_api.get(
+        api_url("/locations/places/search"),
+        payload=load_api_json("place_search.json"),
+        repeat=True,
+    )
+    first = Coordinate(latitude=-27.48081, longitude=153.03891)
+    nearby = Coordinate(latitude=-27.48084, longitude=153.03894)
+    now = 2_000.0
+    with patch("bom_weather_api.client.time.monotonic", side_effect=lambda: now):
+        grid = await client._resolve_coordinate(first)
+        assert (grid.x, grid.y) == (689, 350)
+        assert search_mock.call_count == 1
+
+        # Rounds to the same 3 d.p. coordinate -> cache hit.
+        assert await client._resolve_coordinate(nearby) == grid
+        assert search_mock.call_count == 1
+
+        # Expires after 24 hours.
+        now += PLACE_CACHE_TTL
+        assert await client._resolve_coordinate(nearby) == grid
+        assert search_mock.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("latitude", "longitude"),
+    [
+        (float("nan"), 153.0),
+        (-27.0, float("inf")),
+        (91.0, 153.0),
+        (-27.0, -181.0),
+    ],
+)
+async def test_coordinate_validation(
+    client: BomClient, latitude: float, longitude: float
+) -> None:
+    bad = Coordinate(latitude=latitude, longitude=longitude)
+    with pytest.raises(ValueError, match="Invalid coordinate"):
+        await client._resolve_coordinate(bad)
+
+
+async def test_get_astro_and_15m_cache(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    astro_mock = mock_api.get(
+        api_url(f"/forecasts/astro/{BRISBANE.longitude}/{BRISBANE.latitude}"),
+        payload=load_api_json("astro.json"),
+        repeat=True,
+    )
+    now = 5_000.0
+    with patch("bom_weather_api.client.time.monotonic", side_effect=lambda: now):
+        astro = await client._get_astro(BRISBANE)
+        assert astro.timezone == "Australia/Brisbane"
+        assert date(2026, 12, 16) in astro.days
+        assert astro_mock.call_count == 1
+
+        # Nearby coordinate rounding to same 3 d.p. hits 15m cache.
+        now += ASTRO_CACHE_TTL - 1
+        nearby = Coordinate(latitude=-27.48084, longitude=153.03894)
+        assert await client._get_astro(nearby) == astro
+        assert astro_mock.call_count == 1
+
+        # Expires at 15 minutes.
+        now += 1
+        astro_nearby_mock = mock_api.get(
+            api_url(f"/forecasts/astro/{nearby.longitude}/{nearby.latitude}"),
+            payload=load_api_json("astro.json"),
+        )
+        assert await client._get_astro(nearby) == astro
+        assert astro_nearby_mock.call_count == 1
+
+
+def test_ttl_cache_bounds_entries() -> None:
+    cache: _TtlCache[str, int] = _TtlCache(ttl=60.0, max_entries=2)
+    cache.set("a", 1)
+    cache.set("b", 2)
+    cache.set("a", 10)  # Updating existing key does not evict.
+    assert cache.get("a") == 10
+    assert cache.get("b") == 2
+    cache.set("c", 3)  # Exceeding max_entries evicts oldest ("a").
+    assert cache.get("a") is None
+    assert cache.get("b") == 2
+    assert cache.get("c") == 3

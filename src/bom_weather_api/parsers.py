@@ -7,11 +7,12 @@ and DBF parsers in a worker thread.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import replace
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
 import re
 import struct
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from defusedxml import ElementTree
 
@@ -460,3 +461,151 @@ def parse_legacy_warning(data: Mapping[str, Any]) -> WarningDetails:
         issued_at=_datetime(item.get("issue_time")),
         expires_at=_datetime(item.get("expiry_time")),
     )
+
+
+# --- BoM apikey/v1 place, grid and astronomical parsers ----------------------
+
+# Valid forecast-related Place Hierarchy keys for /forecasts/texts.
+# Excludes flood_watch_area, tidal_location, tsunami_warn, and coast_warn.
+_FORECAST_HIERARCHY_KEYS: Final[tuple[str, ...]] = (
+    "precis_fcst",
+    "locality_fcst",
+    "metropolitan",
+    "public_district",
+    "fire_district",
+    "coast",
+    "marine_coast",
+    "region",
+)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ForecastGridCell:
+    """Resolved Forecast Grid Cell, IANA timezone, and Place Hierarchy AACs."""
+
+    x: int
+    y: int
+    timezone: str
+    hierarchy_aacs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AstroDay:
+    """Sunrise and sunset instants (UTC) for a single local calendar date."""
+
+    date: date
+    sunrise: datetime | None = None
+    sunset: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AstroForecast:
+    """Astronomical forecast indexed by local calendar date."""
+
+    timezone: str | None
+    days: Mapping[date, AstroDay]
+
+
+def _zoneinfo(name: str | None) -> ZoneInfo | None:
+    if name is None:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _grid_coord(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _extract_grid_xy(source: Any) -> tuple[int | None, int | None]:
+    return (
+        _grid_coord(_get(source, "gridcells", "forecast", "x")),
+        _grid_coord(_get(source, "gridcells", "forecast", "y")),
+    )
+
+
+def _extract_hierarchy_aacs(hierarchy: Any) -> tuple[str, ...]:
+    if not isinstance(hierarchy, Mapping):
+        return ()
+    seen: dict[str, None] = {}
+    for key in _FORECAST_HIERARCHY_KEYS:
+        entry = hierarchy.get(key)
+        items = entry if isinstance(entry, list) else [entry]
+        for item in items:
+            if isinstance(item, Mapping) and (aac := _str(item.get("aac"))):
+                seen[aac] = None
+    return tuple(seen)
+
+
+def parse_place_details(data: Mapping[str, Any]) -> ForecastGridCell:
+    """Parse ``/locations/places/details/place/{id}`` into a ForecastGridCell."""
+    place = data.get("place")
+    if not isinstance(place, Mapping):
+        raise BomParseError("Place details response has no place")
+    x, y = _extract_grid_xy(place)
+    tz_name = _str(place.get("timezone"))
+    if x is None or y is None or tz_name is None:
+        raise BomParseError(
+            "Place details response has no forecast grid cell or timezone"
+        )
+    return ForecastGridCell(
+        x=x,
+        y=y,
+        timezone=tz_name,
+        hierarchy_aacs=_extract_hierarchy_aacs(place.get("location_hierarchy")),
+    )
+
+
+def parse_place_search(data: Mapping[str, Any]) -> ForecastGridCell:
+    """Parse ``/locations/places/search`` into a ForecastGridCell."""
+    coord_info = data.get("coordinate_information")
+    place = data.get("place")
+    x, y = _extract_grid_xy(coord_info)
+    if x is None or y is None:
+        x, y = _extract_grid_xy(place)
+    tz_name = _str(_get(coord_info, "timezone")) or _str(_get(place, "timezone"))
+    if x is None or y is None or tz_name is None:
+        raise BomParseError(
+            "Place search response has no forecast grid cell or timezone"
+        )
+    return ForecastGridCell(
+        x=x,
+        y=y,
+        timezone=tz_name,
+        hierarchy_aacs=_extract_hierarchy_aacs(_get(place, "location_hierarchy")),
+    )
+
+
+def parse_astro(
+    data: Mapping[str, Any], *, fallback_timezone: str | None = None
+) -> AstroForecast:
+    """Parse ``/forecasts/astro/{lon}/{lat}`` indexed by local calendar date."""
+    daily = _get(data, "fcst", "daily")
+    if not isinstance(daily, list):
+        raise BomParseError("Astro response has no daily forecast list")
+    tz_name = _str(_get(data, "meta", "local_timezone"))
+    tz = _zoneinfo(tz_name)
+    if tz is None:
+        tz_name = _str(fallback_timezone)
+        tz = _zoneinfo(tz_name)
+    if tz is None:
+        return AstroForecast(timezone=None, days={})
+
+    days: dict[date, AstroDay] = {}
+    for entry in daily:
+        if not isinstance(entry, Mapping):
+            continue
+        date_utc = _datetime(entry.get("date_utc"))
+        if date_utc is None or date_utc.tzinfo is None:
+            continue
+        local_date = date_utc.astimezone(tz).date()
+        days[local_date] = AstroDay(
+            date=local_date,
+            sunrise=_datetime(_get(entry, "astro", "sunrise_utc")),
+            sunset=_datetime(_get(entry, "astro", "sunset_utc")),
+        )
+    return AstroForecast(timezone=tz_name, days=days)

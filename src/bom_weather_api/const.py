@@ -12,13 +12,20 @@ FTP_HOST: Final = "ftp.bom.gov.au"
 FTP_FORECAST_DIR: Final = "/anon/gen/fwo"
 FTP_LOCATIONS_PATH: Final = "/anon/home/adfd/spatial/IDM00013.dbf"
 
-# Undocumented JSON API that backs the BoM app (hourly forecasts and warnings).
+# Undocumented JSON API that backs the BoM website (hourly forecasts, warnings,
+# and daily forecast extras).
+API_BASE_URL: Final = "https://api.bom.gov.au/apikey/v1"
+
+# Undocumented JSON API that backs the BoM app (legacy; removed after migration).
 LEGACY_BASE_URL: Final = "https://api.weather.bom.gov.au/v1"
 
 DEFAULT_TIMEOUT: Final = 30.0
-DEFAULT_USER_AGENT: Final = (
-    f"bom-weather-api/{__version__} (+https://github.com/tinkerologie/bom-weather-api)"
-)
+DEFAULT_USER_AGENT: Final = f"bom-weather-api/{__version__}"
+
+# In-memory monotonic cache TTLs (seconds) and bounded API response limit.
+PLACE_CACHE_TTL: Final = 24 * 60 * 60
+ASTRO_CACHE_TTL: Final = 15 * 60
+MAX_API_RESPONSE_BYTES: Final = 2 * 1024 * 1024
 
 # AAC prefix -> state product identifier prefix. ACT locations use NSW codes.
 STATE_PREFIXES: Final[dict[str, str]] = {

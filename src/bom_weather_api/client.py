@@ -9,20 +9,28 @@ that backs the BoM app.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
+import json
 import logging
+import math
+import re
+import time
 from typing import TYPE_CHECKING, Any, Self
 
 import aiohttp
 
 from .const import (
+    API_BASE_URL,
+    ASTRO_CACHE_TTL,
     DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT,
     FTP_FORECAST_DIR,
     FTP_LOCATIONS_PATH,
     LEGACY_BASE_URL,
+    MAX_API_RESPONSE_BYTES,
+    PLACE_CACHE_TTL,
     PRECIS_PRODUCTS,
     STATE_PREFIXES,
 )
@@ -47,12 +55,17 @@ from .models import (
     WeatherWarning,
 )
 from .parsers import (
+    AstroForecast,
+    ForecastGridCell,
     merge_legacy_daily,
+    parse_astro,
     parse_legacy_hourly,
     parse_legacy_warning,
     parse_legacy_warnings,
     parse_locations,
     parse_observation,
+    parse_place_details,
+    parse_place_search,
     parse_precis,
     parse_stations,
 )
@@ -61,6 +74,42 @@ if TYPE_CHECKING:
     from types import TracebackType
 
 _LOGGER = logging.getLogger(__name__)
+_AAC_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+class _TtlCache[K, V]:
+    """Bounded in-memory monotonic TTL cache."""
+
+    def __init__(self, ttl: float, max_entries: int = 256) -> None:
+        self._ttl = ttl
+        self._max_entries = max_entries
+        self._entries: dict[K, tuple[float, V]] = {}
+
+    def get(self, key: K) -> V | None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if time.monotonic() >= expires_at:
+            del self._entries[key]
+            return None
+        return value
+
+    def set(self, key: K, value: V) -> None:
+        if key not in self._entries and len(self._entries) >= self._max_entries:
+            self._entries.pop(next(iter(self._entries)))
+        self._entries[key] = (time.monotonic() + self._ttl, value)
+
+
+def _coord_cache_key(coordinate: Coordinate) -> tuple[float, float]:
+    lat, lon = coordinate.latitude, coordinate.longitude
+    if (
+        not (math.isfinite(lat) and math.isfinite(lon))
+        or not (-90.0 <= lat <= 90.0)
+        or not (-180.0 <= lon <= 180.0)
+    ):
+        raise ValueError(f"Invalid coordinate: ({lat}, {lon})")
+    return (round(lon, 3), round(lat, 3))
 
 
 def _state_prefix(state: str) -> str:
@@ -80,6 +129,7 @@ class BomClient:
         transport: FileTransport | None = None,
         timeout: float = DEFAULT_TIMEOUT,
         user_agent: str = DEFAULT_USER_AGENT,
+        api_base_url: str = API_BASE_URL,
         legacy_base_url: str = LEGACY_BASE_URL,
     ) -> None:
         """Initialise the client.
@@ -92,7 +142,17 @@ class BomClient:
         self._transport = transport or FtpTransport(timeout=timeout)
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._headers = {"User-Agent": user_agent, "Accept": "application/json"}
+        self._api_base_url = api_base_url.rstrip("/")
         self._legacy_base_url = legacy_base_url.rstrip("/")
+        self._aac_place_cache: _TtlCache[str, ForecastGridCell] = _TtlCache(
+            PLACE_CACHE_TTL
+        )
+        self._coord_place_cache: _TtlCache[tuple[float, float], ForecastGridCell] = (
+            _TtlCache(PLACE_CACHE_TTL)
+        )
+        self._astro_cache: _TtlCache[tuple[float, float], AstroForecast] = _TtlCache(
+            ASTRO_CACHE_TTL
+        )
 
     async def __aenter__(self) -> Self:
         """Enter the async context manager."""
@@ -119,6 +179,101 @@ class BomClient:
         """Download an FTP product and parse it in a worker thread."""
         content = await self._transport.fetch(path)
         return await asyncio.to_thread(_parse, lambda: parser(content))
+
+    async def _api_get(
+        self,
+        path: str,
+        *,
+        params: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+    ) -> Mapping[str, Any]:
+        """GET a BoM ``apikey/v1`` path and return the decoded JSON object."""
+        if self._session is None:
+            self._session = aiohttp.ClientSession()
+        try:
+            async with self._session.get(
+                f"{self._api_base_url}{path}",
+                params=params,
+                headers=self._headers,
+                timeout=self._timeout,
+                allow_redirects=False,
+            ) as response:
+                if response.status == 404:
+                    if _is_json_content_type(response.content_type):
+                        raise BomNotFoundError(f"Not found: {path}", status=404)
+                    raise BomResponseError(
+                        f"Unexpected status 404 for {path}", status=404
+                    )
+                if response.status == 429:
+                    raise BomRateLimitError(
+                        "Rate limited by the BoM API",
+                        status=429,
+                        retry_after=_retry_after(response.headers),
+                    )
+                if response.status >= 300:
+                    raise BomResponseError(
+                        f"Unexpected status {response.status} for {path}",
+                        status=response.status,
+                    )
+                raw = await _read_bounded(response, MAX_API_RESPONSE_BYTES, path)
+                try:
+                    data: Any = json.loads(raw)
+                except (UnicodeDecodeError, ValueError) as err:
+                    raise BomParseError(f"Invalid JSON returned for {path}") from err
+        except TimeoutError as err:
+            raise BomTimeoutError(f"Timeout requesting {path}") from err
+        except aiohttp.ClientError as err:
+            raise BomConnectionError(f"Error requesting {path}: {err}") from err
+        if not isinstance(data, Mapping):
+            raise BomParseError(f"Unexpected response for {path}")
+        return data
+
+    async def _resolve_location(self, location: ForecastLocation) -> ForecastGridCell:
+        """Resolve a Forecast Location's grid cell, timezone and Place Hierarchy."""
+        if not _AAC_RE.fullmatch(location.aac):
+            raise ValueError(f"Invalid AAC: {location.aac}")
+        aac_key = location.aac.upper()
+        if (cached := self._aac_place_cache.get(aac_key)) is not None:
+            return cached
+        coord_key = _coord_cache_key(location.coordinate)
+        try:
+            data = await self._api_get(
+                f"/locations/places/details/place/b{location.aac.lower()}"
+            )
+        except BomNotFoundError:
+            grid = await self._resolve_coordinate(location.coordinate)
+        else:
+            grid = _parse(lambda: parse_place_details(data))
+        self._aac_place_cache.set(aac_key, grid)
+        self._coord_place_cache.set(coord_key, grid)
+        return grid
+
+    async def _resolve_coordinate(self, coordinate: Coordinate) -> ForecastGridCell:
+        """Resolve an arbitrary coordinate's grid cell and timezone in one request."""
+        coord_key = _coord_cache_key(coordinate)
+        if (cached := self._coord_place_cache.get(coord_key)) is not None:
+            return cached
+        data = await self._api_get(
+            "/locations/places/search",
+            params={
+                "coordinate": f'"{coordinate.longitude},{coordinate.latitude}"',
+                "filter": "type:place",
+            },
+        )
+        grid = _parse(lambda: parse_place_search(data))
+        self._coord_place_cache.set(coord_key, grid)
+        return grid
+
+    async def _get_astro(self, coordinate: Coordinate) -> AstroForecast:
+        """Fetch and cache astronomical sunrise/sunset times for a coordinate."""
+        coord_key = _coord_cache_key(coordinate)
+        if (cached := self._astro_cache.get(coord_key)) is not None:
+            return cached
+        data = await self._api_get(
+            f"/forecasts/astro/{coordinate.longitude}/{coordinate.latitude}"
+        )
+        astro = _parse(lambda: parse_astro(data))
+        self._astro_cache.set(coord_key, astro)
+        return astro
 
     async def _legacy(self, path: str) -> Mapping[str, Any]:
         """GET a BoM app API path and return the decoded JSON object."""
@@ -276,6 +431,22 @@ class BomClient:
         """Return the full text of a warning (BoM app API)."""
         data = await self._legacy(f"/warnings/{warning_id}")
         return _parse(lambda: parse_legacy_warning(data))
+
+
+def _is_json_content_type(content_type: str) -> bool:
+    mime = content_type.lower()
+    return mime == "application/json" or mime.endswith("+json")
+
+
+async def _read_bounded(
+    response: aiohttp.ClientResponse, max_bytes: int, path: str
+) -> bytes:
+    buf = bytearray()
+    async for chunk in response.content.iter_chunked(65536):
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise BomParseError(f"Response too large for {path}")
+    return bytes(buf)
 
 
 def _retry_after(headers: Mapping[str, str]) -> int | None:
