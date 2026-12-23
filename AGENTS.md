@@ -27,6 +27,7 @@ integration. Python 3.12+, `src/` layout, hatchling, uv.
 uv sync
 uv run pytest --cov
 uv run ruff format . && uv run ruff check . && uv run mypy
+uvx bandit --recursive src
 ```
 
 ## Releases
