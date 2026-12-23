@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
+from email.utils import parsedate_to_datetime
 from functools import partial
 import json
 import logging
@@ -233,6 +235,11 @@ class BomClient:
                     raise BomResponseError(
                         f"Unexpected status {response.status} for {path}",
                         status=response.status,
+                        retry_after=(
+                            _retry_after(response.headers)
+                            if response.status == 503
+                            else None
+                        ),
                     )
                 raw = await _read_bounded(response, MAX_API_RESPONSE_BYTES, path)
                 try:
@@ -587,10 +594,20 @@ async def _read_bounded(
 
 
 def _retry_after(headers: Mapping[str, str]) -> int | None:
-    try:
-        return int(headers["Retry-After"])
-    except (KeyError, ValueError):
+    raw = headers.get("Retry-After")
+    if raw is None:
         return None
+    value = raw.strip()
+    if value.isascii() and value.isdigit():
+        return int(value)
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    now = datetime.fromtimestamp(time.time(), tz=UTC)
+    return max(0, math.ceil((parsed - now).total_seconds()))
 
 
 def _parse[T](builder: Callable[[], T]) -> T:

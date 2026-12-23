@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 _RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)(?:\s*to\s*(\d+(?:\.\d+)?))?\s*mm")
 _PERCENT_RE = re.compile(r"(\d+)\s*%")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DBF_TERMINATOR = 0x0D
 
 
@@ -77,9 +78,25 @@ def _datetime(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
+    return parsed if parsed.utcoffset() is not None else None
+
+
+def _local_date(value: Any, tz: ZoneInfo | None) -> date | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if _DATE_ONLY_RE.fullmatch(stripped):
+        try:
+            return date.fromisoformat(stripped)
+        except ValueError:
+            return None
+    if tz is None:
+        return None
+    parsed = _datetime(stripped)
+    return parsed.astimezone(tz).date() if parsed is not None else None
 
 
 def _get(data: Any, *path: str) -> Any:
@@ -392,16 +409,14 @@ def _daily_entries_by_date(
     tz = _zoneinfo(_str(_get(data, "meta", "local_timezone"))) or _zoneinfo(
         _str(fallback_timezone)
     )
-    if tz is None:
-        return {}
     by_date: dict[date, Mapping[str, Any]] = {}
     for entry in daily:
         if not isinstance(entry, Mapping):
             continue
-        date_utc = _datetime(entry.get("date_utc"))
-        if date_utc is None or date_utc.tzinfo is None:
+        local_date = _local_date(entry.get("date_utc"), tz)
+        if local_date is None:
             continue
-        by_date[date_utc.astimezone(tz).date()] = entry
+        by_date[local_date] = entry
     return by_date
 
 
@@ -588,16 +603,15 @@ def parse_astro(
         tz_name = _str(fallback_timezone)
         tz = _zoneinfo(tz_name)
     if tz is None:
-        return AstroForecast(timezone=None, days={})
+        tz_name = None
 
     days: dict[date, AstroDay] = {}
     for entry in daily:
         if not isinstance(entry, Mapping):
             continue
-        date_utc = _datetime(entry.get("date_utc"))
-        if date_utc is None or date_utc.tzinfo is None:
+        local_date = _local_date(entry.get("date_utc"), tz)
+        if local_date is None:
             continue
-        local_date = date_utc.astimezone(tz).date()
         days[local_date] = AstroDay(
             date=local_date,
             sunrise=_datetime(_get(entry, "astro", "sunrise_utc")),
@@ -652,13 +666,7 @@ def _parse_three_hourly_buckets(
                 continue
             start = _datetime(entry.get("start_time_utc"))
             end = _datetime(entry.get("end_time_utc"))
-            if (
-                start is None
-                or end is None
-                or start.tzinfo is None
-                or end.tzinfo is None
-                or start >= end
-            ):
+            if start is None or end is None or start >= end:
                 continue
             surf_air = _get(entry, "atm", "surf_air")
             precip = _get(surf_air, "precip")
@@ -772,7 +780,7 @@ def parse_hourly_forecast(
             if not isinstance(entry, Mapping):
                 continue
             when = _datetime(entry.get("time_utc"))
-            if when is None or when.tzinfo is None:
+            if when is None:
                 continue
             surf_air = _get(entry, "atm", "surf_air")
             wind = _get(surf_air, "wind")
@@ -817,6 +825,15 @@ def parse_hourly_forecast(
 # --- BoM apikey/v1 Weather Warnings ------------------------------------------
 
 
+def _severity_codes(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        code = _str(raw)
+        return [code.upper()] if code is not None else []
+    if isinstance(raw, list):
+        return [code.upper() for entry in raw if (code := _str(entry)) is not None]
+    return []
+
+
 def _warning_group_type(severity_codes: Sequence[str]) -> str | None:
     if any(code in WARNING_MAJOR_SEVERITIES for code in severity_codes):
         return "major"
@@ -846,16 +863,7 @@ def parse_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
             else None
         )
 
-        raw_severities = item.get("severity_code")
-        severity_codes = (
-            [
-                code.upper()
-                for entry in raw_severities
-                if (code := _str(entry)) is not None
-            ]
-            if isinstance(raw_severities, list)
-            else []
-        )
+        severity_codes = _severity_codes(item.get("severity_code"))
 
         issue_type = _str(item.get("issue_type"))
         issue_lower = issue_type.lower() if issue_type is not None else None
@@ -867,7 +875,7 @@ def parse_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
         warning = WeatherWarning(
             id=warning_id,
             type=warning_type,
-            title=strip_html(item.get("title")),
+            title=strip_html(item.get("title"), single_line=True),
             short_title=None,
             state=_str(item.get("area_state_code")),
             group_type=_warning_group_type(severity_codes),
@@ -914,7 +922,7 @@ def parse_warning_details(data: Mapping[str, Any]) -> WarningDetails:
 
     return WarningDetails(
         id=warning_id,
-        title=strip_html(warning.get("title")),
+        title=strip_html(warning.get("title"), single_line=True),
         message="\n\n".join(parts) or None,
         issued_at=_datetime(_get(data, "meta", "issue_datetime_utc")),
         expires_at=_datetime(warning.get("expires_datetime_utc")),

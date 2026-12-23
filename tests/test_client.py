@@ -519,6 +519,81 @@ async def test_get_daily_forecast_astro_uses_fallback_timezone(
     assert forecast.days[0].sunset == datetime(2026, 12, 16, 8, 39, 34, tzinfo=UTC)
 
 
+async def test_get_daily_forecast_date_only_date_utc(
+    client: BomClient, transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    transport.files["/anon/gen/fwo/IDQ11295.xml"] = _brisbane_precis_dec2026()
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/daily/689/350"),
+        payload={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-12-16",
+                        "atm": {
+                            "surf_air": {
+                                "radiation": {
+                                    "uv_clear_sky_max_code": 11.2,
+                                    "uv_period_start": "2026-12-15T21:20:00Z",
+                                    "uv_period_end": "2026-12-16T05:50:00Z",
+                                }
+                            }
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    mock_api.get(
+        api_url("/forecasts/texts"),
+        payload={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-12-16",
+                        "atm": {
+                            "surf_air": {
+                                "weather": {"locality_text": "Date-only daily text."}
+                            }
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    mock_api.get(
+        _astro_url(BRISBANE),
+        payload={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-12-16",
+                        "astro": {
+                            "sunrise_utc": "2026-12-15T18:47:13Z",
+                            "sunset_utc": "2026-12-16T08:39:34Z",
+                        },
+                    }
+                ]
+            },
+        },
+    )
+
+    forecast = await client.get_daily_forecast(await _brisbane(client))
+    today = forecast.days[0]
+    assert today.date == date(2026, 12, 16)
+    assert today.uv_index == 11.2
+    assert today.extended_text == "Date-only daily text."
+    assert today.sunrise == datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC)
+    assert today.sunset == datetime(2026, 12, 16, 8, 39, 34, tzinfo=UTC)
+
+
 async def test_get_hourly_forecast(client: BomClient, mock_api: aiointercept) -> None:
     search_mock = mock_api.get(
         api_url("/locations/places/search"),
@@ -1082,15 +1157,105 @@ async def test_api_get_does_not_follow_redirects(
 
 
 async def test_api_get_rate_limit(client: BomClient, mock_api: aiointercept) -> None:
-    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": "90"})
+    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": " 90 "})
     with pytest.raises(BomRateLimitError) as exc:
         await client._api_get("/limited")
     assert exc.value.status == 429
     assert exc.value.retry_after == 90
 
-    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": "bad"})
+    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": "0"})
     with pytest.raises(BomRateLimitError) as exc:
         await client._api_get("/limited")
+    assert exc.value.retry_after == 0
+
+    for bad_value in ("bad", "-5", "Wed, 99 Oct 2026 07:28:00 GMT"):
+        mock_api.get(
+            api_url("/limited"), status=429, headers={"Retry-After": bad_value}
+        )
+        with pytest.raises(BomRateLimitError) as exc:
+            await client._api_get("/limited")
+        assert exc.value.retry_after is None
+
+    fixed_now = datetime(2026, 12, 16, 1, 0, 0, tzinfo=UTC).timestamp()
+    with patch("bom_weather_api.client.time.time", return_value=fixed_now):
+        # IMF-fixdate in the future.
+        mock_api.get(
+            api_url("/limited"),
+            status=429,
+            headers={"Retry-After": "Wed, 16 Dec 2026 01:02:30 GMT"},
+        )
+        with pytest.raises(BomRateLimitError) as exc:
+            await client._api_get("/limited")
+        assert exc.value.status == 429
+        assert exc.value.retry_after == 150
+
+        # ANSI C asctime() HTTP-date (naive -> treated as UTC per RFC 9110).
+        mock_api.get(
+            api_url("/limited"),
+            status=429,
+            headers={"Retry-After": "Wed Dec 16 01:01:00 2026"},
+        )
+        with pytest.raises(BomRateLimitError) as exc:
+            await client._api_get("/limited")
+        assert exc.value.retry_after == 60
+
+        # Past HTTP-date clamps to 0.
+        mock_api.get(
+            api_url("/limited"),
+            status=429,
+            headers={"Retry-After": "Wed, 16 Dec 2026 00:55:00 GMT"},
+        )
+        with pytest.raises(BomRateLimitError) as exc:
+            await client._api_get("/limited")
+        assert exc.value.retry_after == 0
+
+
+async def test_api_get_service_unavailable_retry_after(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    path = api_url("/warnings/list")
+    mock_api.get(path, status=503, headers={"Retry-After": "45"})
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warnings(BRISBANE)
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 503
+    assert exc.value.retry_after == 45
+
+    fixed_now = datetime(2026, 12, 16, 1, 0, 0, tzinfo=UTC).timestamp()
+    with patch("bom_weather_api.client.time.time", return_value=fixed_now):
+        mock_api.get(
+            path,
+            status=503,
+            headers={"Retry-After": "Wed, 16 Dec 2026 01:03:00 GMT"},
+        )
+        with pytest.raises(BomResponseError) as exc:
+            await client.get_warnings(BRISBANE)
+        assert type(exc.value) is BomResponseError
+        assert exc.value.status == 503
+        assert exc.value.retry_after == 180
+
+        mock_api.get(
+            path,
+            status=503,
+            headers={"Retry-After": "Wed, 16 Dec 2026 00:59:00 GMT"},
+        )
+        with pytest.raises(BomResponseError) as exc:
+            await client.get_warnings(BRISBANE)
+        assert exc.value.status == 503
+        assert exc.value.retry_after == 0
+
+    mock_api.get(path, status=503)
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warnings(BRISBANE)
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 503
+    assert exc.value.retry_after is None
+
+    # Other 5xx statuses do not extract Retry-After.
+    mock_api.get(path, status=500, headers={"Retry-After": "60"})
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warnings(BRISBANE)
+    assert exc.value.status == 500
     assert exc.value.retry_after is None
 
 

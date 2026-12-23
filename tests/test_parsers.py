@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta, timezone
 import struct
+from unittest.mock import patch
 
 import pytest
 
@@ -131,6 +132,8 @@ def test_strip_html() -> None:
             "<style>.x { color: red; }</style>"
             "<script>alert('xss')</script>"
             "<svg><g><text>Map</text></g></svg>"
+            "<template><p>Template hidden</p></template>"
+            "<noscript><p>Noscript hidden</p></noscript>"
             "<p>Active warning</p>"
             "</script>"
         )
@@ -140,15 +143,124 @@ def test_strip_html() -> None:
         strip_html("<svg></script><text>Hidden</text></svg><p>Visible</p>") == "Visible"
     )
     assert (
+        strip_html("<template></noscript><p>Still hidden</p></template><p>Shown</p>")
+        == "Shown"
+    )
+    assert (
         strip_html(
             "<svg><svg><text>Inner</text></svg><text>Outer</text></svg><p>After</p>"
         )
         == "After"
     )
     assert strip_html("<p>Temp &lt; 5&deg;C &amp; rising</p>") == "Temp < 5°C & rising"
+    assert strip_html("<p>Rain &lt;5 mm</p>") == "Rain <5 mm"
+    assert strip_html("Para 1.\n\nPara 2.\n   \n\nPara 3.") == (
+        "Para 1.\n\nPara 2.\n\nPara 3."
+    )
     assert strip_html("<script>only script</script>") is None
+    assert strip_html("<template>only template</template>") is None
+    assert strip_html("<noscript>only noscript</noscript>") is None
     assert strip_html("<p></p>") is None
     assert strip_html(None) is None
+
+
+def test_strip_html_lists_and_nesting() -> None:
+    assert (
+        strip_html(
+            "<p>Safety:</p>\n"
+            "<ul>\n"
+            "  <li>Stay indoors.</li>\n"
+            "  <li>Avoid floodwater.</li>\n"
+            "</ul>\n"
+            "<p>Call 000.</p>"
+        )
+        == "Safety:\n\n• Stay indoors.\n• Avoid floodwater.\n\nCall 000."
+    )
+    assert (
+        strip_html(
+            "<ul>\n"
+            "  <li><p>First para</p><p>Second para</p></li>\n"
+            "  <li><p>Next item</p></li>\n"
+            "</ul>"
+        )
+        == "• First para\n\nSecond para\n• Next item"
+    )
+    assert strip_html("<ol><li>Alpha</li><li>Beta</li></ol>") == "1. Alpha\n2. Beta"
+    assert (
+        strip_html('<ol start="5"><li>Five</li><li>Six</li></ol>') == "5. Five\n6. Six"
+    )
+    assert strip_html('<ol start="bad"><li>One</li></ol>') == "1. One"
+    assert (
+        strip_html('<ol><li>One</li><li value="10">Ten</li><li>Eleven</li></ol>')
+        == "1. One\n10. Ten\n11. Eleven"
+    )
+    assert (
+        strip_html("<ol reversed><li>Third</li><li>Second</li><li>First</li></ol>")
+        == "3. Third\n2. Second\n1. First"
+    )
+    assert (
+        strip_html('<ol reversed start="5"><li>Five</li><li>Four</li></ol>')
+        == "5. Five\n4. Four"
+    )
+    assert (
+        strip_html('<ol reversed><li>A</li><li value="10">B</li><li>C</li></ol>')
+        == "3. A\n10. B\n9. C"
+    )
+    # Nested mixed lists preserve indentation without blank lines between items.
+    assert (
+        strip_html(
+            "<ul>"
+            "  <li>Outer 1"
+            "    <ol>"
+            "      <li>Inner A</li>"
+            "      <li>Inner B</li>"
+            "    </ol>"
+            "  </li>"
+            "  <li>Outer 2</li>"
+            "</ul>"
+        )
+        == "• Outer 1\n  1. Inner A\n  2. Inner B\n• Outer 2"
+    )
+    # Nested list inside an empty outer item preserves the preceding paragraph break.
+    assert (
+        strip_html("<p>Intro</p><ul><li><ul><li>Nested only</li></ul></li></ul>")
+        == "Intro\n\n  • Nested only"
+    )
+    # Unclosed ordered list and empty items finalize cleanly.
+    assert strip_html("<ol><li></li><li>One<li>Two") == "1. One\n2. Two"
+    # Orphan list items and unmatched closing list tags do not crash.
+    assert strip_html("<li>Orphan 1</li><li>Orphan 2</li></ul>") == (
+        "Orphan 1\n\nOrphan 2"
+    )
+    # Deeply nested lists are bounded at 32 levels (indent capped at 31 * 2 spaces).
+    deep_html = "<ul>" * 35 + "<li>Deep</li>" + "</ul>" * 35
+    assert strip_html(deep_html) == ("  " * 31) + "• Deep"
+
+
+def test_strip_html_hardening_and_single_line() -> None:
+    # Surviving raw <tag markup returns None rather than leaking HTML.
+    assert strip_html("<p>Escaped &lt;script&gt;alert(1)&lt;/script&gt;</p>") is None
+    assert strip_html("<p>Escaped &lt;div&gt;text&lt;/div&gt;</p>") is None
+    assert strip_html("<p>Escaped &lt;/p&gt;</p>") is None
+    assert strip_html("<p>Escaped &lt;!-- comment --&gt;</p>") is None
+    assert strip_html("<p>Escaped &lt;?xml?&gt;</p>") is None
+
+    # AssertionError from HTMLParser is caught and returns None.
+    with patch(
+        "bom_weather_api.models._HtmlTextExtractor.feed",
+        side_effect=AssertionError("malformed declaration"),
+    ):
+        assert strip_html("<p>Broken</p>") is None
+
+    # single_line collapses multi-paragraph titles onto one line.
+    assert (
+        strip_html(
+            "<p>Severe Thunderstorm Warning</p><p>for HEAVY RAINFALL</p>",
+            single_line=True,
+        )
+        == "Severe Thunderstorm Warning for HEAVY RAINFALL"
+    )
+    assert strip_html("<p></p>", single_line=True) is None
 
 
 def test_float_rejects_bad_values() -> None:
@@ -539,6 +651,118 @@ def test_merge_daily_extras_gaps_missing_tz_and_clears_now() -> None:
     assert merge_daily_extras(empty).days == ()
 
 
+def test_merge_daily_extras_date_only_and_rejects_naive_timestamps() -> None:
+    forecast = parse_precis(PRECIS, "X_PT001")
+    merged = merge_daily_extras(
+        forecast,
+        daily={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-10-28",
+                        "atm": {
+                            "surf_air": {
+                                "radiation": {
+                                    "uv_clear_sky_max_code": 9.4,
+                                    # Naive datetime and date-only strings must be rejected.
+                                    "uv_period_start": "2026-10-28T08:00:00",
+                                    "uv_period_end": "2026-10-28",
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "date_utc": "2026-02-30",  # invalid calendar date skipped
+                        "atm": {
+                            "surf_air": {"radiation": {"uv_clear_sky_max_code": 5.0}}
+                        },
+                    },
+                ]
+            },
+        },
+        texts={
+            "meta": {},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": " 2026-10-29 ",
+                        "atm": {
+                            "surf_air": {
+                                "weather": {"locality_text": "Date-only local text."}
+                            }
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    assert merged.days[0].date == date(2026, 10, 28)
+    assert merged.days[0].uv_index == 9.4
+    assert merged.days[0].uv_start is None
+    assert merged.days[0].uv_end is None
+    assert merged.days[1].date == date(2026, 10, 29)
+    assert merged.days[1].extended_text == "Date-only local text."
+
+
+def test_parsers_reject_naive_iso_datetimes() -> None:
+    precis = parse_precis(
+        b"""<product>
+        <amoc>
+          <issue-time-utc>2026-10-28T05:00:00</issue-time-utc>
+          <next-routine-issue-time-utc>2026-10-28</next-routine-issue-time-utc>
+        </amoc>
+        <forecast><area aac="X_PT001" type="location">
+          <forecast-period start-time-local="2026-10-28T05:00:00"/>
+          <forecast-period start-time-local="2026-10-28"/>
+          <forecast-period start-time-local="2026-10-29T00:00:00+10:00"/>
+        </area></forecast></product>""",
+        "X_PT001",
+    )
+    assert precis.issued_at is None
+    assert precis.next_issue_at is None
+    assert [day.date for day in precis.days] == [date(2026, 10, 29)]
+
+    obs = parse_observation(
+        b"""<product><observations>
+        <station bom-id="1" description="One">
+          <period time-utc="2026-10-28T01:40:00"><level>
+            <element type="maximum_air_temperature" time-utc="2026-10-28">30.0</element>
+          </level></period>
+        </station></observations></product>""",
+        "1",
+    )
+    assert obs is not None
+    assert obs.observed_at is None
+    assert obs.temp_max_at is None
+
+    warnings = parse_warnings(
+        {
+            "warnings": [
+                {
+                    "id": "IDQ21013",
+                    "issue_datetime_utc": "2026-12-15T04:10:21",
+                    "expires_datetime_utc": "2026-12-16",
+                }
+            ]
+        }
+    )
+    assert warnings[0].issued_at is None
+    assert warnings[0].expires_at is None
+
+    details = parse_warning_details(
+        {
+            "meta": {"issue_datetime_utc": "2026-12-15T04:10:21"},
+            "warning": {
+                "id": "IDQ21013",
+                "expires_datetime_utc": "2026-12-16",
+            },
+        }
+    )
+    assert details.issued_at is None
+    assert details.expires_at is None
+
+
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
@@ -875,7 +1099,7 @@ def test_parse_astro_dst_and_edge_cases() -> None:
     assert fallback.timezone == "Australia/Perth"
     assert date(2026, 12, 16) in fallback.days
 
-    # No valid timezone yields empty days instead of raising or guessing.
+    # No valid timezone yields empty days for UTC timestamps instead of guessing.
     no_tz = parse_astro(
         {
             "meta": {},
@@ -883,6 +1107,36 @@ def test_parse_astro_dst_and_edge_cases() -> None:
         }
     )
     assert no_tz == AstroForecast(timezone=None, days={})
+
+    # Date-only YYYY-MM-DD date_utc values match as local dates, while naive
+    # sunrise/sunset timestamps are rejected.
+    date_only = parse_astro(
+        {
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-12-16",
+                        "astro": {
+                            "sunrise_utc": "2026-12-15T18:47:13Z",
+                            "sunset_utc": "2026-12-16T08:39:34",  # naive rejected
+                        },
+                    },
+                    {
+                        "date_utc": "2026-02-30",  # invalid calendar date skipped
+                        "astro": {"sunrise_utc": "2026-02-28T18:00:00Z"},
+                    },
+                ]
+            },
+        }
+    )
+    assert date_only.days == {
+        date(2026, 12, 16): AstroDay(
+            date=date(2026, 12, 16),
+            sunrise=datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC),
+            sunset=None,
+        )
+    }
 
 
 @pytest.mark.parametrize(
@@ -1349,7 +1603,10 @@ def test_parse_warnings_type_mapping(code: str | None, expected: str | None) -> 
         (["UNK"], None),
         ([], None),
         (None, None),
-        ("SEV", None),
+        ("SEV", "major"),
+        ("min", "minor"),
+        ("   ", None),
+        (123, None),
         ([None, "", "MIN"], "minor"),
     ],
 )
@@ -1395,12 +1652,23 @@ def test_parse_warnings_cancellations_and_gaps() -> None:
                     "issue_type": None,
                     "severity_code": ["CAN", "can"],
                 },
+                # Excluded: bare-string CAN severity code.
+                {
+                    "id": "IDQ21006",
+                    "issue_type": "Update",
+                    "severity_code": "CAN",
+                },
+                {
+                    "id": "IDQ21007",
+                    "issue_type": None,
+                    "severity_code": " can ",
+                },
                 # Retained: mixed active + CAN partial district cancellation.
                 {
                     "id": "IDQ21004",
                     "issue_type": "Update",
                     "severity_code": ["SEV", "CAN"],
-                    "title": "<p>Heatwave &amp; Fire</p>",
+                    "title": "<p>Heatwave &amp; Fire</p><p>for Southeast Coast</p>",
                 },
                 # Retained: missing issue_type and empty severity list.
                 {
@@ -1414,7 +1682,7 @@ def test_parse_warnings_cancellations_and_gaps() -> None:
     assert [w.id for w in warnings] == ["IDQ21004", "IDQ21005"]
     assert warnings[0].phase == "update"
     assert warnings[0].group_type == "major"
-    assert warnings[0].title == "Heatwave & Fire"
+    assert warnings[0].title == "Heatwave & Fire for Southeast Coast"
     assert warnings[1].phase is None
     assert warnings[1].group_type is None
 
@@ -1453,7 +1721,11 @@ def test_parse_warning_details_sections_dedup_and_html_stripping() -> None:
             "meta": {"issue_datetime_utc": "2026-12-15T04:10:21Z"},
             "warning": {
                 "id": "IDQ21047",
-                "title": "<p>Severe Thunderstorm Warning</p><script>x()</script>",
+                "title": (
+                    "<p>Severe Thunderstorm Warning</p>"
+                    "<p>for HEAVY RAINFALL</p>"
+                    "<script>x()</script>"
+                ),
                 "expires_datetime_utc": "2026-12-15T07:10:21Z",
                 "advice": "<p>Fallback advice not used</p>",
                 "info": [
@@ -1484,7 +1756,7 @@ def test_parse_warning_details_sections_dedup_and_html_stripping() -> None:
         }
     )
     assert details.id == "IDQ21047"
-    assert details.title == "Severe Thunderstorm Warning"
+    assert details.title == "Severe Thunderstorm Warning for HEAVY RAINFALL"
     assert details.message == (
         "Damaging winds likely.\n\nStorm moving east.\n\nHeavy rainfall possible."
     )
