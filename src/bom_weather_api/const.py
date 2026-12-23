@@ -86,18 +86,47 @@ COMPASS_POINTS: Final[tuple[str, ...]] = (
     "NNW",
 )
 
-# 3-letter BoM apikey/v1 warning type codes mapped to canonical snake_case names.
+# All 16 official BoM Warning Family codes (plus aliases STW/SWW) mapped to
+# canonical snake_case names.
 WARNING_TYPES: Final[dict[str, str]] = {
+    "WBU": "bushwalkers_weather_alert",
+    "WCH": "coastal_hazard_warning",
+    "WFW": "fire_weather_warning",
+    "WFL": "flood_warning",
+    "WFT": "flood_watch",
+    "WFR": "frost_warning",
+    "WHS": "hazardous_surf_warning",
+    "WHW": "heatwave_warning",
+    "WMS": "marine_wind_warning",
+    "WOW": "ocean_wind_warning",
+    "WRW": "road_weather_alert",
     "WST": "severe_thunderstorm_warning",
     "STW": "severe_thunderstorm_warning",
     "WSW": "severe_weather_warning",
     "SWW": "severe_weather_warning",
-    "WFL": "flood_warning",
-    "WHW": "heatwave_warning",
-    "WMS": "marine_wind_warning",
-    "WOW": "ocean_wind_warning",
-    "WFW": "fire_weather_warning",
     "WSG": "sheep_graziers_warning",
+    "WTC": "tropical_cyclone_warning",
+    "WTW": "tsunami_warning",
+}
+
+# Canonical Warning Family snake_case names mapped to official concise labels.
+WARNING_SHORT_TITLES: Final[dict[str, str]] = {
+    "bushwalkers_weather_alert": "Bushwalkers Weather Alert",
+    "coastal_hazard_warning": "Coastal Hazard Warning",
+    "fire_weather_warning": "Fire Weather Warning",
+    "flood_warning": "Flood Warning",
+    "flood_watch": "Flood Watch",
+    "frost_warning": "Frost Warning",
+    "hazardous_surf_warning": "Hazardous Surf Warning",
+    "heatwave_warning": "Heatwave Warning",
+    "marine_wind_warning": "Marine Wind Warning",
+    "ocean_wind_warning": "Ocean Wind Warning",
+    "road_weather_alert": "Road Weather Alert",
+    "severe_thunderstorm_warning": "Severe Thunderstorm Warning",
+    "severe_weather_warning": "Severe Weather Warning",
+    "sheep_graziers_warning": "Sheep Graziers Warning",
+    "tropical_cyclone_warning": "Tropical Cyclone Watch/Warning",
+    "tsunami_warning": "Tsunami Warning",
 }
 
 # Severity codes from /warnings/list mapped to WeatherWarning.group_type.

@@ -1297,7 +1297,7 @@ def test_parse_warnings_fixture() -> None:
     assert warning.id == "IDQ21013"
     assert warning.type == "heatwave_warning"
     assert warning.title == "Heatwave warning"
-    assert warning.short_title is None
+    assert warning.short_title == "Heatwave Warning"
     assert warning.state == "QLD"
     assert warning.group_type == "major"
     assert warning.phase == "alert"
@@ -1309,28 +1309,42 @@ def test_parse_warnings_fixture() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "expected"),
+    ("code", "expected_type", "expected_short_title"),
     [
-        ("WST", "severe_thunderstorm_warning"),
-        ("STW", "severe_thunderstorm_warning"),
-        ("WSW", "severe_weather_warning"),
-        ("SWW", "severe_weather_warning"),
-        ("WFL", "flood_warning"),
-        ("WHW", "heatwave_warning"),
-        ("WMS", "marine_wind_warning"),
-        ("WOW", "ocean_wind_warning"),
-        ("WFW", "fire_weather_warning"),
-        ("WSG", "sheep_graziers_warning"),
-        ("whw", "heatwave_warning"),
-        ("WCY", "WCY"),
-        (None, None),
+        ("WBU", "bushwalkers_weather_alert", "Bushwalkers Weather Alert"),
+        ("WCH", "coastal_hazard_warning", "Coastal Hazard Warning"),
+        ("WFW", "fire_weather_warning", "Fire Weather Warning"),
+        ("WFL", "flood_warning", "Flood Warning"),
+        ("WFT", "flood_watch", "Flood Watch"),
+        ("WFR", "frost_warning", "Frost Warning"),
+        ("WHS", "hazardous_surf_warning", "Hazardous Surf Warning"),
+        ("WHW", "heatwave_warning", "Heatwave Warning"),
+        ("WMS", "marine_wind_warning", "Marine Wind Warning"),
+        ("WOW", "ocean_wind_warning", "Ocean Wind Warning"),
+        ("WRW", "road_weather_alert", "Road Weather Alert"),
+        ("WST", "severe_thunderstorm_warning", "Severe Thunderstorm Warning"),
+        ("STW", "severe_thunderstorm_warning", "Severe Thunderstorm Warning"),
+        ("WSW", "severe_weather_warning", "Severe Weather Warning"),
+        ("SWW", "severe_weather_warning", "Severe Weather Warning"),
+        ("WSG", "sheep_graziers_warning", "Sheep Graziers Warning"),
+        ("WTC", "tropical_cyclone_warning", "Tropical Cyclone Watch/Warning"),
+        ("WTW", "tsunami_warning", "Tsunami Warning"),
+        ("whw", "heatwave_warning", "Heatwave Warning"),
+        (" wtc ", "tropical_cyclone_warning", "Tropical Cyclone Watch/Warning"),
+        ("WCY", "WCY", None),
+        ("   ", None, None),
+        (None, None, None),
     ],
 )
-def test_parse_warnings_type_mapping(code: str | None, expected: str | None) -> None:
+def test_parse_warnings_type_mapping(
+    code: str | None,
+    expected_type: str | None,
+    expected_short_title: str | None,
+) -> None:
     warnings = parse_warnings({"warnings": [{"id": "IDQ21013", "type": code}]})
     assert len(warnings) == 1
-    assert warnings[0].type == expected
-    assert warnings[0].short_title is None
+    assert warnings[0].type == expected_type
+    assert warnings[0].short_title == expected_short_title
 
 
 @pytest.mark.parametrize(
