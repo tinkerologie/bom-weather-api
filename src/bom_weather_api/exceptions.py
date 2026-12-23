@@ -18,10 +18,17 @@ class BomTimeoutError(BomConnectionError):
 class BomResponseError(BomError):
     """The BoM API returned an unexpected HTTP status."""
 
-    def __init__(self, message: str, *, status: int) -> None:
-        """Initialise the error with the HTTP status code."""
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int,
+        retry_after: int | None = None,
+    ) -> None:
+        """Initialise the error with the HTTP status code and optional retry delay."""
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
 
 class BomNotFoundError(BomResponseError):
@@ -30,11 +37,6 @@ class BomNotFoundError(BomResponseError):
 
 class BomRateLimitError(BomResponseError):
     """The BoM API is rate limiting requests."""
-
-    def __init__(self, message: str, *, status: int, retry_after: int | None) -> None:
-        """Initialise the error with the server supplied retry delay."""
-        super().__init__(message, status=status)
-        self.retry_after = retry_after
 
 
 class BomParseError(BomError):
