@@ -618,7 +618,10 @@ def _retry_after(headers: Mapping[str, str]) -> int | None:
         return None
     value = raw.strip()
     if value.isascii() and value.isdigit():
-        return int(value)
+        try:
+            return int(value)
+        except ValueError:
+            return None
     try:
         parsed = parsedate_to_datetime(value)
     except (TypeError, ValueError):

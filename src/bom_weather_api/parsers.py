@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from defusedxml import ElementTree
 
+from ._html import _extract_html, strip_html
 from .const import (
     API_BASE_URL,
     WARNING_MAJOR_SEVERITIES,
@@ -40,10 +41,8 @@ from .models import (
     WarningDetails,
     WarningImage,
     WeatherWarning,
-    _extract_html,
     bearing_to_compass,
     icon_descriptor,
-    strip_html,
 )
 
 if TYPE_CHECKING:
@@ -56,8 +55,11 @@ _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DBF_TERMINATOR = 0x0D
 _MAX_REFERENCE_LINKS: Final = 32
 _MAX_LINK_LENGTH: Final = 2048
+_MAX_RAW_LINK_LENGTH: Final = _MAX_LINK_LENGTH + 64
+_MAX_HOSTNAME_LENGTH: Final = 253
+_TRAILING_LINK_PUNCT: Final = ".,;:!?"
 _HTTPS_LINK_RE = re.compile(r"(?<![\w:/])https://[^\s<>\"']+", re.IGNORECASE)
-_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _SAFETY_ADVICE_PREFIX_RE = re.compile(
     r"^safety\s+advice(?::(?:\s+|$)|(?:\s*\n+|$))",
     re.IGNORECASE,
@@ -912,8 +914,19 @@ def _is_cancelled_info(section: Mapping[str, Any]) -> bool:
     phase = _str(section.get("phase"))
     if phase is not None and phase.upper().startswith("CAN"):
         return True
-    severity = _str(section.get("severity_code"))
-    return severity is not None and severity.upper() == "CAN"
+    codes = _severity_codes(section.get("severity_code"))
+    return bool(codes) and all(code == "CAN" for code in codes)
+
+
+def _is_valid_hostname(hostname: str) -> bool:
+    if len(hostname) > _MAX_HOSTNAME_LENGTH:
+        return False
+    labels = hostname.split(".")
+    return (
+        len(labels) >= 2
+        and not labels[-1].isdigit()
+        and all(_DNS_LABEL_RE.fullmatch(label) is not None for label in labels)
+    )
 
 
 def _add_reference_link(links: dict[str, None], candidate: str) -> None:
@@ -921,7 +934,6 @@ def _add_reference_link(links: dict[str, None], candidate: str) -> None:
         len(links) >= _MAX_REFERENCE_LINKS
         or not candidate
         or len(candidate) > _MAX_LINK_LENGTH
-        or candidate in links
         or "\\" in candidate
         or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
     ):
@@ -933,27 +945,41 @@ def _add_reference_link(links: dict[str, None], candidate: str) -> None:
         return
     if (
         parsed.scheme == "https"
-        and parsed.hostname
-        and "." in parsed.hostname
-        and _HOSTNAME_RE.fullmatch(parsed.hostname)
+        and parsed.hostname is not None
+        and _is_valid_hostname(parsed.hostname)
         and parsed.username is None
         and parsed.password is None
         and port in (None, 443)
     ):
-        links[candidate] = None
+        links[f"https{candidate[5:]}"] = None
+
+
+def _trim_text_link(candidate: str) -> str:
+    end = len(candidate)
+    paren_balance = candidate.count(")") - candidate.count("(")
+    bracket_balance = candidate.count("]") - candidate.count("[")
+    while True:
+        ch = candidate[end - 1]
+        if ch in _TRAILING_LINK_PUNCT:
+            end -= 1
+        elif ch == ")" and paren_balance > 0:
+            end -= 1
+            paren_balance -= 1
+        elif ch == "]" and bracket_balance > 0:
+            end -= 1
+            bracket_balance -= 1
+        else:
+            break
+    return candidate[:end]
 
 
 def _collect_text_links(links: dict[str, None], text: str) -> None:
     for match in _HTTPS_LINK_RE.finditer(text):
         if len(links) >= _MAX_REFERENCE_LINKS:
             break
-        candidate = match.group().rstrip(".,;:!?")
-        for opening, closing in (("(", ")"), ("[", "]")):
-            while candidate.endswith(closing) and candidate.count(
-                closing
-            ) > candidate.count(opening):
-                candidate = candidate[:-1]
-        _add_reference_link(links, candidate.rstrip(".,;:!?"))
+        if match.end() - match.start() > _MAX_RAW_LINK_LENGTH:
+            continue
+        _add_reference_link(links, _trim_text_link(match.group()))
 
 
 def _clean_detail_text(value: Any, links: dict[str, None]) -> str | None:
