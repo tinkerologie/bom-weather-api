@@ -6,6 +6,15 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Mapped all 16 official BoM Warning Families (`WBU`, `WCH`, `WFW`, `WFL`,
+  `WFT`, `WFR`, `WHS`, `WHW`, `WMS`, `WOW`, `WRW`, `WST`/`STW`, `WSW`/`SWW`,
+  `WSG`, `WTC`, `WTW`) in `const.WARNING_TYPES` and added
+  `const.WARNING_SHORT_TITLES` to populate `WeatherWarning.short_title`
+  deterministically (leaving unknown codes verbatim for `type` and `None` for
+  `short_title`).
+
 ## [0.3.0] - 2026-12-16
 
 ### Changed
