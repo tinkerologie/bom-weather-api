@@ -15,6 +15,10 @@ from bom_weather_api import (
     DailyForecastDay,
     HourlyForecastPoint,
     NowForecast,
+    RiverHeight,
+    WarningDetails,
+    WarningImage,
+    WeatherWarning,
     bearing_to_compass,
     compass_to_bearing,
     geohash_encode,
@@ -1714,6 +1718,50 @@ def test_parse_warnings_malformed(payload: dict[str, object]) -> None:
         parse_warnings(payload)
 
 
+def test_warning_models_defaults_and_immutability() -> None:
+    observed_at = datetime(2026, 12, 15, 4, 0, tzinfo=UTC)
+    river = RiverHeight(
+        location="Brisbane River at City Gauge",
+        height=2.45,
+        tendency="rising",
+        observed_at=observed_at,
+    )
+    assert river.location == "Brisbane River at City Gauge"
+    assert river.height == 2.45
+    assert river.tendency == "rising"
+    assert river.observed_at == observed_at
+    assert not hasattr(river, "__dict__")
+    with pytest.raises(AttributeError):
+        river.height = 3.0  # type: ignore[misc]
+
+    minimal_river = RiverHeight(location="Mary River at Gympie", height=0.0)
+    assert minimal_river.tendency is None
+    assert minimal_river.observed_at is None
+
+    image = WarningImage(
+        id="IDQ21047",
+        url="https://api.bom.gov.au/apikey/v1/products/IDQ21047",
+    )
+    assert image.id == "IDQ21047"
+    assert image.url == "https://api.bom.gov.au/apikey/v1/products/IDQ21047"
+    assert image.content_type == "image/png"
+    assert not hasattr(image, "__dict__")
+    with pytest.raises(AttributeError):
+        image.id = "IDQ21048"  # type: ignore[misc]
+
+    details = WarningDetails(id="IDQ21013")
+    assert details.affected_areas is None
+    assert details.safety_advice is None
+    assert details.validity_period is None
+    assert details.next_issue is None
+    assert details.reference_links == ()
+    assert details.river_heights == ()
+    assert details.images == ()
+
+    warning = WeatherWarning(id="IDQ21013")
+    assert warning.details is None
+
+
 def test_parse_warning_details_fixture() -> None:
     details = parse_warning_details(load_api_json("warning_detail.json"))
     assert details.id == "IDQ21013"
@@ -1727,6 +1775,539 @@ def test_parse_warning_details_fixture() -> None:
     assert "Brisbane Metropolitan Area" in details.message
     assert "Safety Advice:" not in details.message
     assert "<" not in details.message
+    assert details.affected_areas == (
+        "Severe heatwave warning for: Peninsula, Gulf Country, Channel Country, "
+        "Darling Downs and Granite Belt and Southeast Coast"
+    )
+    assert "Central West" not in details.affected_areas
+    assert details.safety_advice is not None
+    assert details.safety_advice.startswith(
+        "Severe heatwaves can be dangerous for many people"
+    )
+    assert "Safety Advice:" not in details.safety_advice
+    assert details.safety_advice.endswith(
+        "https://www.qld.gov.au/health/staying-healthy/environmental/heatsafe"
+    )
+    assert (
+        details.validity_period
+        == "Valid for Tuesday 15 December 2026 to Friday 18 December 2026"
+    )
+    assert (
+        details.next_issue
+        == "The next heatwave warning will be issued by 3:00pm EST on Wednesday 16 December 2026"
+    )
+    assert details.reference_links == (
+        "https://www.qld.gov.au/health/staying-healthy/environmental/heatsafe",
+    )
+    assert details.river_heights == ()
+    assert details.images == ()
+
+
+def test_parse_warning_details_affected_areas_and_safety_advice() -> None:
+    details = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21050",
+                "advice": "<p>Safety Advice: Stay indoors.</p>",
+                "advice_contact": "For emergency assistance call SES on 132 500.",
+                "instruction": "Stay indoors.",
+                "validity_text": "<p>Valid until 6:00pm EST</p>",
+                "next_issue": "<p>Next issue at 5:00pm EST</p>",
+                "info": [
+                    {
+                        "phase": "CAN",
+                        "for_text": "Cancel warning for:",
+                        "area_summary": "Cancelled District",
+                        "flood_status": "Cancelled flood status",
+                        "prediction": "Cancelled prediction",
+                    },
+                    {
+                        "phase": "REN",
+                        "for_text": "Flood warning for:",
+                        "area_summary": [
+                            "Brisbane River",
+                            None,
+                            "Bremer River",
+                            "Brisbane River",
+                        ],
+                        "flood_status": "<p>Minor flooding is occurring.</p>",
+                        "prediction": "<p>Peak expected overnight.</p>",
+                    },
+                    {
+                        "phase": "REN",
+                        "for_text": "Same text",
+                        "area_summary": "Same text",
+                    },
+                    {
+                        "phase": "REN",
+                        "for_text": "<p>Line one</p><p>Line two</p>",
+                        "area_summary": ["<p>Area A</p><p>Area B</p>", "Area C"],
+                    },
+                ],
+            }
+        }
+    )
+    assert details.affected_areas == (
+        "Flood warning for: Brisbane River, Bremer River\n"
+        "Minor flooding is occurring.\n"
+        "Peak expected overnight.\n\n"
+        "Same text\n\n"
+        "Line one\n\nLine two\n"
+        "Area A\n\nArea B\nArea C"
+    )
+    assert "Cancelled" not in details.affected_areas
+    assert details.safety_advice == (
+        "Stay indoors.\n\nFor emergency assistance call SES on 132 500."
+    )
+    assert details.validity_period == "Valid until 6:00pm EST"
+    assert details.next_issue == "Next issue at 5:00pm EST"
+
+    # Standalone "Safety Advice:" heading strips to empty, keeping contact only.
+    heading_only = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21051",
+                "advice": "<p>Safety Advice:</p>",
+                "advice_contact": "Call 000 in emergencies.",
+                "info": [],
+            }
+        }
+    )
+    assert heading_only.safety_advice == "Call 000 in emergencies."
+
+    # Heading line without colon strips cleanly, while prose starting with
+    # "Safety advice for..." is preserved verbatim.
+    no_colon_heading = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21052",
+                "advice": "<p>SAFETY ADVICE</p><p>Keep clear of floodwater.</p>",
+                "info": [],
+            }
+        }
+    )
+    assert no_colon_heading.safety_advice == "Keep clear of floodwater."
+
+    prose_advice = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21053",
+                "advice": "<p>Safety advice for motorists is to slow down.</p>",
+                "info": [],
+            }
+        }
+    )
+    assert prose_advice.safety_advice == "Safety advice for motorists is to slow down."
+
+
+def test_parse_warning_details_reference_links() -> None:
+    long_url = "https://example.com/" + "a" * 2048
+    details = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21060",
+                "advice": (
+                    '<p>Visit <a href="https://www.ses.qld.gov.au/flood">SES</a>, '
+                    '<a name="top">top</a>, '
+                    '<a href="http://insecure.example.com">HTTP</a>, '
+                    '<a href="javascript:alert(1)">JS</a>, '
+                    '<a href="https://localhost/internal">Local</a>, '
+                    '<a href="https://user:pass@example.com/secret">Creds</a>, '
+                    '<a href="https://example.com:8443/alt">Port</a>, '
+                    '<a href="https://example.com:99999/bad">BadPort</a>, '
+                    '<a href="https://example.com:443/ok">HTTPS443</a>, '
+                    '<a href="https://example.com/a\\b">Backslash</a>, '
+                    '<a href="https://example.com/a\x07b">Ctrl</a>, '
+                    f'<a href="{long_url}">TooLong</a>.</p>'
+                    '<template><a href="https://hidden.example.com/tpl">Hidden</a></template>'
+                ),
+                "instruction": (
+                    "Check (https://example.com/guide.), [https://example.com/alert], "
+                    "https://en.wikipedia.org/wiki/Flood_(Australia)., "
+                    "https://www.ses.qld.gov.au/flood, and http://ignore.example.com/x."
+                ),
+                "validity_text": '<a href="https://broken.example.com">x</a> &lt;div&gt;',
+                "info": [
+                    {
+                        "phase": "CAN",
+                        "summary": "Cancelled link https://cancelled.example.com/old",
+                    },
+                    {
+                        "phase": "REN",
+                        "summary": "Live updates at https://www.bom.gov.au/qld/warnings/.",
+                    },
+                ],
+            }
+        }
+    )
+    assert details.reference_links == (
+        "https://www.bom.gov.au/qld/warnings/",
+        "https://www.ses.qld.gov.au/flood",
+        "https://example.com:443/ok",
+        "https://example.com/guide",
+        "https://example.com/alert",
+        "https://en.wikipedia.org/wiki/Flood_(Australia)",
+    )
+
+    # Cap at 32 deduplicated HTTPS links across hrefs and plain text.
+    many_urls = " ".join(f"https://example.com/p/{i}" for i in range(40))
+    capped = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21061",
+                "instruction": many_urls,
+                "info": [],
+            }
+        }
+    )
+    assert len(capped.reference_links) == 32
+    assert capped.reference_links[0] == "https://example.com/p/0"
+    assert capped.reference_links[-1] == "https://example.com/p/31"
+
+
+def test_parse_warning_details_river_heights() -> None:
+    details = parse_warning_details(
+        {
+            "ref": {"product": {"number": "IDQ20829"}, "type": "WFL"},
+            "warning": {
+                "id": "IDQ20829",
+                "title": "Flood Warning for the Brisbane River",
+                "info": [
+                    # Valid rising observation with aware timestamp & entity in name.
+                    {
+                        "phase": "REN",
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_basin",
+                                        "code": "QLD_RC170",
+                                        "name": "Brisbane River",
+                                    },
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "code": "QLD_RO001",
+                                        "name": "  Brisbane River &amp; City   Gauge ",
+                                    },
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [
+                            {
+                                "height_m": "3.45",
+                                "height_change_tendency": " Rising ",
+                                "height_obs_datetime_utc": "2026-12-15T04:00:00Z",
+                            }
+                        ],
+                    },
+                    # Valid zero height, falling tendency, naive timestamp rejected.
+                    {
+                        "type": "wfl",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "name": "Bremer River at Ipswich",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [
+                            {
+                                "height_m": 0,
+                                "height_change_tendency": "FALLING",
+                                "height_obs_datetime_utc": "2026-12-15T04:00:00",
+                            }
+                        ],
+                    },
+                    # Valid negative height, steady tendency, missing timestamp.
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "name": "Lockyer Creek at Gatton",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [
+                            {
+                                "height_m": -0.25,
+                                "height_change_tendency": "steady",
+                            }
+                        ],
+                    },
+                    # Valid height with unrecognised tendency -> tendency=None.
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "name": "Stanley River at Woodford",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [
+                            {
+                                "height_m": 1.2,
+                                "height_change_tendency": "peaking",
+                            }
+                        ],
+                    },
+                    # Skipped: cancelled section.
+                    {
+                        "phase": "CAN",
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "name": "Cancelled Gauge",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": 4.0}],
+                    },
+                    # Skipped: non-WFL section type.
+                    {
+                        "type": "WHW",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "name": "Wrong Type Gauge",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": 4.0}],
+                    },
+                    # Skipped: multiple river_site_obs rows.
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "name": "Two Rows Gauge",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": 1.0}, {"height_m": 2.0}],
+                    },
+                    # Skipped: non-dict river_site_obs row.
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "name": "Bad Row Gauge",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": ["not-a-dict"],
+                    },
+                    # Skipped: multiple aac:river_obs_site geocodes.
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {"type": "aac:river_obs_site", "name": "Site A"},
+                                    {"type": "aac:river_obs_site", "name": "Site B"},
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": 2.0}],
+                    },
+                    # Skipped: forecast site only (no river_obs_site).
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_fcst_site",
+                                        "name": "Forecast Site",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": 2.0}],
+                    },
+                    # Skipped: malformed area / geocode structures.
+                    {
+                        "type": "WFL",
+                        "area": None,
+                        "river_site_obs": [{"height_m": 2.0}],
+                    },
+                    {
+                        "type": "WFL",
+                        "area": ["not-a-dict"],
+                        "river_site_obs": [{"height_m": 2.0}],
+                    },
+                    {
+                        "type": "WFL",
+                        "area": [{"geocode": "not-a-list"}],
+                        "river_site_obs": [{"height_m": 2.0}],
+                    },
+                    {
+                        "type": "WFL",
+                        "area": [{"geocode": ["not-a-dict"]}],
+                        "river_site_obs": [{"height_m": 2.0}],
+                    },
+                    # Skipped: invalid/non-finite heights and blank site name.
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {"type": "aac:river_obs_site", "name": "NaN Gauge"}
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": float("nan")}],
+                    },
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {"type": "aac:river_obs_site", "name": "Inf Gauge"}
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": float("inf")}],
+                    },
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {"type": "aac:river_obs_site", "name": "Bool Gauge"}
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": True}],
+                    },
+                    {
+                        "type": "WFL",
+                        "area": [
+                            {"geocode": [{"type": "aac:river_obs_site", "name": "   "}]}
+                        ],
+                        "river_site_obs": [{"height_m": 1.5}],
+                    },
+                ],
+            },
+        }
+    )
+    assert details.river_heights == (
+        RiverHeight(
+            location="Brisbane River & City Gauge",
+            height=3.45,
+            tendency="rising",
+            observed_at=datetime(2026, 12, 15, 4, 0, tzinfo=UTC),
+        ),
+        RiverHeight(
+            location="Bremer River at Ipswich",
+            height=0.0,
+            tendency="falling",
+            observed_at=None,
+        ),
+        RiverHeight(
+            location="Lockyer Creek at Gatton",
+            height=-0.25,
+            tendency="steady",
+            observed_at=None,
+        ),
+        RiverHeight(
+            location="Stanley River at Woodford",
+            height=1.2,
+            tendency=None,
+            observed_at=None,
+        ),
+    )
+
+
+def test_parse_warning_details_images() -> None:
+    payload = {
+        "warning": {
+            "id": "IDQ21047",
+            "info": [
+                {"phase": "CAN", "link_image": "/products/IDQ21000"},
+                {"phase": "REN", "link_image": "/products/IDQ21047"},
+                {"phase": "REN", "link_image": "/products/IDQ21047"},
+                {"phase": "REN", "link_image": "/products/IDQ21048"},
+                {"phase": "REN", "link_image": None},
+                {"phase": "REN", "link_image": "/products/idq21049"},
+                {"phase": "REN", "link_image": "/products/IDQ21049?foo=bar"},
+                {"phase": "REN", "link_image": "/products/../IDQ21049"},
+                {
+                    "phase": "REN",
+                    "link_image": "https://evil.example/products/IDQ21049",
+                },
+                {"phase": "REN", "link_image": "/products/IDQ2104"},
+                {"phase": "REN", "link_image": " /products/IDQ21049 "},
+            ],
+        }
+    }
+    details = parse_warning_details(payload)
+    assert details.images == (
+        WarningImage(
+            id="IDQ21047",
+            url="https://api.bom.gov.au/apikey/v1/products/IDQ21047",
+            content_type="image/png",
+        ),
+        WarningImage(
+            id="IDQ21048",
+            url="https://api.bom.gov.au/apikey/v1/products/IDQ21048",
+            content_type="image/png",
+        ),
+    )
+
+    custom = parse_warning_details(
+        payload, api_base_url="https://proxy.example.com/bom/"
+    )
+    assert custom.images == (
+        WarningImage(
+            id="IDQ21047",
+            url="https://proxy.example.com/bom/products/IDQ21047",
+            content_type="image/png",
+        ),
+        WarningImage(
+            id="IDQ21048",
+            url="https://proxy.example.com/bom/products/IDQ21048",
+            content_type="image/png",
+        ),
+    )
+
+    # Cap at 8 distinct images per warning.
+    many_images = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21047",
+                "info": [{"link_image": f"/products/IDQ2100{i}"} for i in range(10)],
+            }
+        }
+    )
+    assert len(many_images.images) == 8
+    assert [img.id for img in many_images.images] == [f"IDQ2100{i}" for i in range(8)]
 
 
 def test_parse_warning_details_sections_dedup_and_html_stripping() -> None:
@@ -1795,6 +2376,7 @@ def test_parse_warning_details_fallback_advice_instruction_and_ref_id() -> None:
     assert details.issued_at is None
     assert details.expires_at is None
     assert details.message == "Safety Advice:\n\nStay cool.\n\nVisit health website."
+    assert details.safety_advice == "Stay cool.\n\nVisit health website."
 
     empty = parse_warning_details(
         {

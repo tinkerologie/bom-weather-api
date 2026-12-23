@@ -68,8 +68,10 @@ def _parse_html_int(value: str | None) -> int | None:
 class _HtmlTextExtractor(HTMLParser):
     """Extract plain text from HTML fragments while ignoring active elements."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, collect_links: bool = False) -> None:
         super().__init__(convert_charrefs=True)
+        self._collect_links = collect_links
+        self.links: list[str] = []
         self._lines: list[str] = []
         self._current: list[str] = []
         self._skip_stack: list[str] = []
@@ -175,6 +177,10 @@ class _HtmlTextExtractor(HTMLParser):
             self._break_paragraph()
         elif tag in _LINE_HTML_TAGS:
             self._flush_line()
+        elif tag == "a" and self._collect_links:
+            href = dict(attrs).get("href")
+            if href is not None:
+                self.links.append(href.strip())
 
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIP_HTML_TAGS:
@@ -221,21 +227,28 @@ class _HtmlTextExtractor(HTMLParser):
         return "\n".join(self._lines)
 
 
-def strip_html(value: Any, *, single_line: bool = False) -> str | None:
-    """Convert a BoM HTML fragment to plain text, keeping paragraph breaks."""
+def _extract_html(
+    value: Any, *, single_line: bool = False, collect_links: bool = False
+) -> tuple[str | None, list[str]]:
     if not isinstance(value, str):
-        return None
-    parser = _HtmlTextExtractor()
+        return None, []
+    parser = _HtmlTextExtractor(collect_links=collect_links)
     try:
         parser.feed(value)
         parser.close()
     except AssertionError:
-        return None
+        return None, []
     text = parser.text()
     if not text or _RAW_HTML_TAG_RE.search(text):
-        return None
+        return None, []
     if single_line:
-        return " ".join(text.split())
+        text = " ".join(text.split())
+    return text, parser.links
+
+
+def strip_html(value: Any, *, single_line: bool = False) -> str | None:
+    """Convert a BoM HTML fragment to plain text, keeping paragraph breaks."""
+    text, _ = _extract_html(value, single_line=single_line)
     return text
 
 
@@ -463,6 +476,46 @@ class HourlyForecast:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RiverHeight:
+    """A site-linked river level observation included in a Flood Warning."""
+
+    location: str
+    height: float
+    """Water height in metres."""
+    tendency: str | None = None
+    """Change tendency: ``rising``, ``falling`` or ``steady``."""
+    observed_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WarningImage:
+    """Metadata for a Warning Graphic referenced by a Weather Warning."""
+
+    id: str
+    """BoM product ID, e.g. ``IDQ21047``."""
+    url: str
+    content_type: str = "image/png"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WarningDetails:
+    """Structured content of a BoM Weather Warning."""
+
+    id: str
+    title: str | None = None
+    message: str | None = None
+    issued_at: datetime | None = None
+    expires_at: datetime | None = None
+    affected_areas: str | None = None
+    safety_advice: str | None = None
+    validity_period: str | None = None
+    next_issue: str | None = None
+    reference_links: tuple[str, ...] = ()
+    river_heights: tuple[RiverHeight, ...] = ()
+    images: tuple[WarningImage, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class WeatherWarning:
     """A current BoM warning affecting a location."""
 
@@ -480,19 +533,10 @@ class WeatherWarning:
     expires_at: datetime | None = None
     message: str | None = None
     """Plain-text warning message, set by ``get_warnings(details=True)``."""
+    details: WarningDetails | None = None
+    """Structured Warning Details, set by ``get_warnings(details=True)``."""
 
     @property
     def is_cancelled(self) -> bool:
         """Return True if this is a cancellation notice."""
         return self.phase == "cancelled"
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class WarningDetails:
-    """The full text of a BoM warning."""
-
-    id: str
-    title: str | None = None
-    message: str | None = None
-    issued_at: datetime | None = None
-    expires_at: datetime | None = None

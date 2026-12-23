@@ -507,8 +507,9 @@ class BomClient:
     ) -> list[WeatherWarning]:
         """Return active Weather Warnings for a coordinate.
 
-        Cancellations are excluded. With ``details=True`` the plain-text
-        message of each warning is fetched as well.
+        Cancellations are excluded. With ``details=True`` the structured
+        ``WarningDetails`` and plain-text message of each warning are fetched
+        and attached when the detail revision matches.
         """
         data = await self._api_get(
             "/warnings/list",
@@ -539,19 +540,37 @@ class BomClient:
         for warning, result in zip(warnings, results, strict=True):
             if isinstance(result, BaseException) and not isinstance(result, BomError):
                 raise result
-            enriched.append(
-                replace(warning, message=result.message)
-                if isinstance(result, WarningDetails)
-                else warning
-            )
+            if isinstance(result, WarningDetails):
+                if _details_match_revision(warning, result):
+                    enriched.append(
+                        replace(warning, message=result.message, details=result)
+                    )
+                    continue
+                _LOGGER.debug(
+                    "Skipping stale warning details for %s (list=%s, detail=%s)",
+                    warning.id,
+                    warning.issued_at,
+                    result.issued_at,
+                )
+            enriched.append(warning)
         return enriched
 
     async def get_warning(self, warning_id: str) -> WarningDetails:
-        """Return the full text of a Weather Warning."""
+        """Return the full structured details of a Weather Warning."""
         if not _WARNING_ID_RE.fullmatch(warning_id):
             raise ValueError(f"Invalid warning ID: {warning_id}")
         data = await self._api_get(f"/warnings/warning/{warning_id}")
-        return _parse(lambda: parse_warning_details(data))
+        return _parse(
+            lambda: parse_warning_details(data, api_base_url=self._api_base_url)
+        )
+
+
+def _details_match_revision(warning: WeatherWarning, details: WarningDetails) -> bool:
+    return (
+        warning.issued_at is None
+        or details.issued_at is None
+        or details.issued_at == warning.issued_at
+    )
 
 
 def _texts_aacs(

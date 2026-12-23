@@ -24,6 +24,7 @@ from bom_weather_api import (
     Coordinate,
     ForecastLocation,
     WarningDetails,
+    WarningImage,
     __version__,
 )
 from bom_weather_api.client import _read_bounded, _TtlCache
@@ -766,6 +767,7 @@ async def test_get_warnings(client: BomClient, mock_api: aiointercept) -> None:
     assert warning.issued_at == datetime(2026, 12, 15, 4, 10, 21, tzinfo=UTC)
     assert warning.expires_at == datetime(2026, 12, 16, 10, 10, 21, tzinfo=UTC)
     assert warning.message is None
+    assert warning.details is None
 
     ((_, calls),) = mock_api.requests.items()
     assert calls[0].kwargs["query"] == {
@@ -888,10 +890,135 @@ async def test_get_warnings_with_details(
     assert warnings[0].message is not None
     assert "Maximum temperatures in the mid thirties" in warnings[0].message
     assert "<" not in warnings[0].message
+    assert warnings[0].details is not None
+    assert warnings[0].details.message == warnings[0].message
+    assert warnings[0].details.affected_areas is not None
+    assert "Central West" not in warnings[0].details.affected_areas
+    assert warnings[0].details.reference_links == (
+        "https://www.qld.gov.au/health/staying-healthy/environmental/heatsafe",
+    )
     assert warnings[1].message == "Stay cool."
+    assert warnings[1].details is not None
+    assert warnings[1].details.safety_advice == "Stay cool."
     assert warnings[1].group_type == "major"
     assert warnings[2].message is None
+    assert warnings[2].details is None
     assert warnings[2].group_type == "minor"
+
+
+async def test_get_warnings_details_revision_verification_and_custom_base_url(
+    transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    custom_base = "https://custom.bom.example/apikey/v1"
+    mock_api.get(
+        re.compile(rf"^{re.escape(custom_base)}/warnings/list(?:\?|$)"),
+        payload={
+            "warnings": [
+                # Exact matching UTC revision (with graphic).
+                {
+                    "id": "IDQ21013",
+                    "type": "WHW",
+                    "issue_type": "Alert",
+                    "issue_datetime_utc": "2026-12-15T04:10:21Z",
+                },
+                # Matching instant expressed with +10:00 offset.
+                {
+                    "id": "IDQ21014",
+                    "type": "WST",
+                    "issue_type": "Update",
+                    "issue_datetime_utc": "2026-12-15T14:10:21+10:00",
+                },
+                # Stale CDN detail response (earlier issued_at than list).
+                {
+                    "id": "IDQ21015",
+                    "type": "WFL",
+                    "issue_type": "Update",
+                    "issue_datetime_utc": "2026-12-15T06:00:00Z",
+                },
+                # Detail missing issued_at -> still attached.
+                {
+                    "id": "IDQ21016",
+                    "type": "WFW",
+                    "issue_type": "Alert",
+                    "issue_datetime_utc": "2026-12-15T06:00:00Z",
+                },
+            ]
+        },
+    )
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21013",
+        payload=load_api_json("warning_detail.json"),
+    )
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21014",
+        payload={
+            "meta": {"issue_datetime_utc": "2026-12-15T04:10:21Z"},
+            "warning": {
+                "id": "IDQ21014",
+                "title": "Severe Thunderstorm Warning",
+                "info": [
+                    {
+                        "phase": "REN",
+                        "summary": "Damaging winds.",
+                        "link_image": "/products/IDQ21047",
+                    }
+                ],
+            },
+        },
+    )
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21015",
+        payload={
+            "meta": {"issue_datetime_utc": "2026-12-15T05:00:00Z"},
+            "warning": {
+                "id": "IDQ21015",
+                "title": "Stale Flood Warning",
+                "info": [{"phase": "REN", "summary": "Old summary."}],
+            },
+        },
+    )
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21016",
+        payload={
+            "warning": {
+                "id": "IDQ21016",
+                "title": "Fire Weather Warning",
+                "info": [{"phase": "REN", "summary": "Extreme fire danger."}],
+            },
+        },
+    )
+    async with (
+        aiohttp.ClientSession() as session,
+        BomClient(
+            session, transport=transport, api_base_url=f"{custom_base}/"
+        ) as custom_client,
+    ):
+        warnings = await custom_client.get_warnings(BRISBANE, details=True)
+
+    assert [w.id for w in warnings] == ["IDQ21013", "IDQ21014", "IDQ21015", "IDQ21016"]
+
+    # Matching UTC revision attached.
+    assert warnings[0].details is not None
+    assert warnings[0].message == warnings[0].details.message
+
+    # Matching offset-equivalent revision attached with custom base URL on image.
+    assert warnings[1].message == "Damaging winds."
+    assert warnings[1].details is not None
+    assert warnings[1].details.images == (
+        WarningImage(
+            id="IDQ21047",
+            url=f"{custom_base}/products/IDQ21047",
+            content_type="image/png",
+        ),
+    )
+
+    # Stale revision skipped: neither details nor message attached.
+    assert warnings[2].message is None
+    assert warnings[2].details is None
+
+    # Detail without issued_at attached when list issued_at cannot be disproved.
+    assert warnings[3].message == "Extreme fire danger."
+    assert warnings[3].details is not None
 
 
 async def test_get_warnings_details_unexpected_error(
@@ -980,6 +1107,42 @@ async def test_get_warning(client: BomClient, mock_api: aiointercept) -> None:
     assert details.expires_at == datetime(2026, 12, 16, 10, 10, 21, tzinfo=UTC)
     assert details.message is not None
     assert "Brisbane Metropolitan Area" in details.message
+
+
+async def test_get_warning_propagates_custom_api_base_url_to_images(
+    transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    custom_base = "https://custom.bom.example/apikey/v1"
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21047",
+        payload={
+            "warning": {
+                "id": "IDQ21047",
+                "title": "Severe Thunderstorm Warning",
+                "info": [
+                    {
+                        "phase": "REN",
+                        "summary": "Damaging winds.",
+                        "link_image": "/products/IDQ21047",
+                    }
+                ],
+            }
+        },
+    )
+    async with (
+        aiohttp.ClientSession() as session,
+        BomClient(
+            session, transport=transport, api_base_url=f"{custom_base}/"
+        ) as custom_client,
+    ):
+        details = await custom_client.get_warning("IDQ21047")
+    assert details.images == (
+        WarningImage(
+            id="IDQ21047",
+            url=f"{custom_base}/products/IDQ21047",
+            content_type="image/png",
+        ),
+    )
 
 
 async def test_get_warning_errors(client: BomClient, mock_api: aiointercept) -> None:
