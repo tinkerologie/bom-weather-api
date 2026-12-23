@@ -6,6 +6,53 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+### Added
+
+- Exported frozen, slotted `RiverHeight` and `WarningImage` dataclasses from
+  the package root, extended `WarningDetails` with structured optional fields
+  (`affected_areas`, `safety_advice`, `validity_period`, `next_issue`,
+  `reference_links`, `river_heights`, and `images`), and added
+  `WeatherWarning.details`.
+- Extended `parse_warning_details` with an optional `api_base_url` parameter
+  (propagated from `BomClient`, backwards compatible with existing callers) to
+  extract affected areas, safety advice (stripping redundant leading
+  `Safety Advice:` headings plus `advice_contact` and `instruction`), validity
+  period, next-issue notice, deduplicated `https://` reference links, active
+  `WFL` flood `RiverHeight` observations, and validated
+  `/products/ID[A-Z][0-9]{5}` `WarningImage` Warning Graphic metadata (capped
+  at 8) while excluding cancelled `info` sections.
+- Mapped all 16 official BoM Warning Families (`WBU`, `WCH`, `WFW`, `WFL`,
+  `WFT`, `WFR`, `WHS`, `WHW`, `WMS`, `WOW`, `WRW`, `WST`/`STW`, `WSW`/`SWW`,
+  `WSG`, `WTC`, `WTW`) in `const.WARNING_TYPES` and added
+  `const.WARNING_SHORT_TITLES` to populate `WeatherWarning.short_title`
+  deterministically (leaving unknown codes verbatim for `type` and `None` for
+  `short_title`).
+
+### Changed
+
+- Updated `BomClient.get_warnings(details=True)` to attach structured
+  `WarningDetails` to `WeatherWarning.details` alongside `message`, verifying
+  that `details.issued_at` matches `warning.issued_at` when both are present
+  and skipping stale mismatched detail responses.
+- Hardened `strip_html` to skip `<template>` and `<noscript>` blocks (with
+  tag-stack tracking), preserve `<ul>` bullets and `<ol>` numbering (`start`,
+  `value`, `reversed`, and nesting bounded at depth 32), catch `AssertionError`
+  from the HTML parser, return `None` when raw `<tag` markup survives parsing,
+  and support `single_line=True` (used to collapse multi-paragraph warning
+  titles onto one line).
+- Hardened ISO datetime parsing to reject naive datetimes (`utcoffset() is
+  None` returns `None`) while allowing date-only `YYYY-MM-DD` `date_utc` values
+  as local dates in daily Forecast Extras and astronomy parsing.
+- Updated `parse_warnings` to accept both list and bare-string `severity_code`
+  values (such as `"CAN"` or `"SEV"`) when classifying cancellations and
+  `group_type`.
+- Extended `Retry-After` parsing to support RFC 9110 HTTP-date values (clamping
+  past dates to `0`) in addition to integer seconds, and added optional
+  `retry_after` to `BomResponseError` (populated on HTTP `503` responses as
+  well as `429` via `BomRateLimitError`).
+
 ## [0.3.0] - 2026-12-16
 
 ### Changed

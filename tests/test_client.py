@@ -24,6 +24,7 @@ from bom_weather_api import (
     Coordinate,
     ForecastLocation,
     WarningDetails,
+    WarningImage,
     __version__,
 )
 from bom_weather_api.client import _read_bounded, _TtlCache
@@ -519,6 +520,81 @@ async def test_get_daily_forecast_astro_uses_fallback_timezone(
     assert forecast.days[0].sunset == datetime(2026, 12, 16, 8, 39, 34, tzinfo=UTC)
 
 
+async def test_get_daily_forecast_date_only_date_utc(
+    client: BomClient, transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    transport.files["/anon/gen/fwo/IDQ11295.xml"] = _brisbane_precis_dec2026()
+    mock_api.get(
+        api_url("/locations/places/details/place/bqld_pt001"),
+        payload=load_api_json("place_details.json"),
+    )
+    mock_api.get(
+        api_url("/forecasts/daily/689/350"),
+        payload={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-12-16",
+                        "atm": {
+                            "surf_air": {
+                                "radiation": {
+                                    "uv_clear_sky_max_code": 11.2,
+                                    "uv_period_start": "2026-12-15T21:20:00Z",
+                                    "uv_period_end": "2026-12-16T05:50:00Z",
+                                }
+                            }
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    mock_api.get(
+        api_url("/forecasts/texts"),
+        payload={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-12-16",
+                        "atm": {
+                            "surf_air": {
+                                "weather": {"locality_text": "Date-only daily text."}
+                            }
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    mock_api.get(
+        _astro_url(BRISBANE),
+        payload={
+            "meta": {"local_timezone": "Australia/Brisbane"},
+            "fcst": {
+                "daily": [
+                    {
+                        "date_utc": "2026-12-16",
+                        "astro": {
+                            "sunrise_utc": "2026-12-15T18:47:13Z",
+                            "sunset_utc": "2026-12-16T08:39:34Z",
+                        },
+                    }
+                ]
+            },
+        },
+    )
+
+    forecast = await client.get_daily_forecast(await _brisbane(client))
+    today = forecast.days[0]
+    assert today.date == date(2026, 12, 16)
+    assert today.uv_index == 11.2
+    assert today.extended_text == "Date-only daily text."
+    assert today.sunrise == datetime(2026, 12, 15, 18, 47, 13, tzinfo=UTC)
+    assert today.sunset == datetime(2026, 12, 16, 8, 39, 34, tzinfo=UTC)
+
+
 async def test_get_hourly_forecast(client: BomClient, mock_api: aiointercept) -> None:
     search_mock = mock_api.get(
         api_url("/locations/places/search"),
@@ -684,19 +760,55 @@ async def test_get_warnings(client: BomClient, mock_api: aiointercept) -> None:
     assert warning.id == "IDQ21013"
     assert warning.type == "heatwave_warning"
     assert warning.title == "Heatwave warning"
-    assert warning.short_title is None
+    assert warning.short_title == "Heatwave Warning"
     assert warning.state == "QLD"
     assert warning.group_type == "major"
     assert warning.phase == "alert"
     assert warning.issued_at == datetime(2026, 12, 15, 4, 10, 21, tzinfo=UTC)
     assert warning.expires_at == datetime(2026, 12, 16, 10, 10, 21, tzinfo=UTC)
     assert warning.message is None
+    assert warning.details is None
 
     ((_, calls),) = mock_api.requests.items()
     assert calls[0].kwargs["query"] == {
         "area_type": ["coordinate"],
         "area_code": ["153.02,-27.46"],
     }
+
+
+async def test_get_warnings_maps_all_families_and_short_title(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    mock_api.get(
+        api_url("/warnings/list"),
+        payload={
+            "warnings": [
+                {"id": "IDQ21001", "type": "WTC", "issue_type": "Alert"},
+                {"id": "IDQ21002", "type": "WTW", "issue_type": "Alert"},
+                {"id": "IDQ21003", "type": "WFT", "issue_type": "Alert"},
+                {"id": "IDQ21004", "type": "WHS", "issue_type": "Alert"},
+                {"id": "IDQ21005", "type": "WFR", "issue_type": "Alert"},
+                {"id": "IDQ21006", "type": "WCH", "issue_type": "Alert"},
+                {"id": "IDQ21007", "type": "WRW", "issue_type": "Alert"},
+                {"id": "IDQ21008", "type": "WBU", "issue_type": "Alert"},
+                {"id": "IDQ21009", "type": "STW", "issue_type": "Alert"},
+                {"id": "IDQ21010", "type": "WCY", "issue_type": "Alert"},
+            ]
+        },
+    )
+    warnings = await client.get_warnings(BRISBANE)
+    assert [(w.type, w.short_title) for w in warnings] == [
+        ("tropical_cyclone_warning", "Tropical Cyclone Watch/Warning"),
+        ("tsunami_warning", "Tsunami Warning"),
+        ("flood_watch", "Flood Watch"),
+        ("hazardous_surf_warning", "Hazardous Surf Warning"),
+        ("frost_warning", "Frost Warning"),
+        ("coastal_hazard_warning", "Coastal Hazard Warning"),
+        ("road_weather_alert", "Road Weather Alert"),
+        ("bushwalkers_weather_alert", "Bushwalkers Weather Alert"),
+        ("severe_thunderstorm_warning", "Severe Thunderstorm Warning"),
+        ("WCY", None),
+    ]
 
 
 async def test_get_warnings_none(client: BomClient, mock_api: aiointercept) -> None:
@@ -778,10 +890,135 @@ async def test_get_warnings_with_details(
     assert warnings[0].message is not None
     assert "Maximum temperatures in the mid thirties" in warnings[0].message
     assert "<" not in warnings[0].message
+    assert warnings[0].details is not None
+    assert warnings[0].details.message == warnings[0].message
+    assert warnings[0].details.affected_areas is not None
+    assert "Central West" not in warnings[0].details.affected_areas
+    assert warnings[0].details.reference_links == (
+        "https://www.qld.gov.au/health/staying-healthy/environmental/heatsafe",
+    )
     assert warnings[1].message == "Stay cool."
+    assert warnings[1].details is not None
+    assert warnings[1].details.safety_advice == "Stay cool."
     assert warnings[1].group_type == "major"
     assert warnings[2].message is None
+    assert warnings[2].details is None
     assert warnings[2].group_type == "minor"
+
+
+async def test_get_warnings_details_revision_verification_and_custom_base_url(
+    transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    custom_base = "https://custom.bom.example/apikey/v1"
+    mock_api.get(
+        re.compile(rf"^{re.escape(custom_base)}/warnings/list(?:\?|$)"),
+        payload={
+            "warnings": [
+                # Exact matching UTC revision (with graphic).
+                {
+                    "id": "IDQ21013",
+                    "type": "WHW",
+                    "issue_type": "Alert",
+                    "issue_datetime_utc": "2026-12-15T04:10:21Z",
+                },
+                # Matching instant expressed with +10:00 offset.
+                {
+                    "id": "IDQ21014",
+                    "type": "WST",
+                    "issue_type": "Update",
+                    "issue_datetime_utc": "2026-12-15T14:10:21+10:00",
+                },
+                # Stale CDN detail response (earlier issued_at than list).
+                {
+                    "id": "IDQ21015",
+                    "type": "WFL",
+                    "issue_type": "Update",
+                    "issue_datetime_utc": "2026-12-15T06:00:00Z",
+                },
+                # Detail missing issued_at -> still attached.
+                {
+                    "id": "IDQ21016",
+                    "type": "WFW",
+                    "issue_type": "Alert",
+                    "issue_datetime_utc": "2026-12-15T06:00:00Z",
+                },
+            ]
+        },
+    )
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21013",
+        payload=load_api_json("warning_detail.json"),
+    )
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21014",
+        payload={
+            "meta": {"issue_datetime_utc": "2026-12-15T04:10:21Z"},
+            "warning": {
+                "id": "IDQ21014",
+                "title": "Severe Thunderstorm Warning",
+                "info": [
+                    {
+                        "phase": "REN",
+                        "summary": "Damaging winds.",
+                        "link_image": "/products/IDQ21047",
+                    }
+                ],
+            },
+        },
+    )
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21015",
+        payload={
+            "meta": {"issue_datetime_utc": "2026-12-15T05:00:00Z"},
+            "warning": {
+                "id": "IDQ21015",
+                "title": "Stale Flood Warning",
+                "info": [{"phase": "REN", "summary": "Old summary."}],
+            },
+        },
+    )
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21016",
+        payload={
+            "warning": {
+                "id": "IDQ21016",
+                "title": "Fire Weather Warning",
+                "info": [{"phase": "REN", "summary": "Extreme fire danger."}],
+            },
+        },
+    )
+    async with (
+        aiohttp.ClientSession() as session,
+        BomClient(
+            session, transport=transport, api_base_url=f"{custom_base}/"
+        ) as custom_client,
+    ):
+        warnings = await custom_client.get_warnings(BRISBANE, details=True)
+
+    assert [w.id for w in warnings] == ["IDQ21013", "IDQ21014", "IDQ21015", "IDQ21016"]
+
+    # Matching UTC revision attached.
+    assert warnings[0].details is not None
+    assert warnings[0].message == warnings[0].details.message
+
+    # Matching offset-equivalent revision attached with custom base URL on image.
+    assert warnings[1].message == "Damaging winds."
+    assert warnings[1].details is not None
+    assert warnings[1].details.images == (
+        WarningImage(
+            id="IDQ21047",
+            url=f"{custom_base}/products/IDQ21047",
+            content_type="image/png",
+        ),
+    )
+
+    # Stale revision skipped: neither details nor message attached.
+    assert warnings[2].message is None
+    assert warnings[2].details is None
+
+    # Detail without issued_at attached when list issued_at cannot be disproved.
+    assert warnings[3].message == "Extreme fire danger."
+    assert warnings[3].details is not None
 
 
 async def test_get_warnings_details_unexpected_error(
@@ -870,6 +1107,42 @@ async def test_get_warning(client: BomClient, mock_api: aiointercept) -> None:
     assert details.expires_at == datetime(2026, 12, 16, 10, 10, 21, tzinfo=UTC)
     assert details.message is not None
     assert "Brisbane Metropolitan Area" in details.message
+
+
+async def test_get_warning_propagates_custom_api_base_url_to_images(
+    transport: FakeTransport, mock_api: aiointercept
+) -> None:
+    custom_base = "https://custom.bom.example/apikey/v1"
+    mock_api.get(
+        f"{custom_base}/warnings/warning/IDQ21047",
+        payload={
+            "warning": {
+                "id": "IDQ21047",
+                "title": "Severe Thunderstorm Warning",
+                "info": [
+                    {
+                        "phase": "REN",
+                        "summary": "Damaging winds.",
+                        "link_image": "/products/IDQ21047",
+                    }
+                ],
+            }
+        },
+    )
+    async with (
+        aiohttp.ClientSession() as session,
+        BomClient(
+            session, transport=transport, api_base_url=f"{custom_base}/"
+        ) as custom_client,
+    ):
+        details = await custom_client.get_warning("IDQ21047")
+    assert details.images == (
+        WarningImage(
+            id="IDQ21047",
+            url=f"{custom_base}/products/IDQ21047",
+            content_type="image/png",
+        ),
+    )
 
 
 async def test_get_warning_errors(client: BomClient, mock_api: aiointercept) -> None:
@@ -1082,15 +1355,112 @@ async def test_api_get_does_not_follow_redirects(
 
 
 async def test_api_get_rate_limit(client: BomClient, mock_api: aiointercept) -> None:
-    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": "90"})
+    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": " 90 "})
     with pytest.raises(BomRateLimitError) as exc:
         await client._api_get("/limited")
     assert exc.value.status == 429
     assert exc.value.retry_after == 90
 
-    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": "bad"})
+    mock_api.get(api_url("/limited"), status=429, headers={"Retry-After": "0"})
     with pytest.raises(BomRateLimitError) as exc:
         await client._api_get("/limited")
+    assert exc.value.retry_after == 0
+
+    for bad_value in ("bad", "-5", "Wed, 99 Oct 2026 07:28:00 GMT", "9" * 5000):
+        mock_api.get(
+            api_url("/limited"), status=429, headers={"Retry-After": bad_value}
+        )
+        with pytest.raises(BomRateLimitError) as exc:
+            await client._api_get("/limited")
+        assert exc.value.retry_after is None
+
+    fixed_now = datetime(2026, 12, 16, 1, 0, 0, tzinfo=UTC).timestamp()
+    with patch("bom_weather_api.client.time.time", return_value=fixed_now):
+        # IMF-fixdate in the future.
+        mock_api.get(
+            api_url("/limited"),
+            status=429,
+            headers={"Retry-After": "Wed, 16 Dec 2026 01:02:30 GMT"},
+        )
+        with pytest.raises(BomRateLimitError) as exc:
+            await client._api_get("/limited")
+        assert exc.value.status == 429
+        assert exc.value.retry_after == 150
+
+        # ANSI C asctime() HTTP-date (naive -> treated as UTC per RFC 9110).
+        mock_api.get(
+            api_url("/limited"),
+            status=429,
+            headers={"Retry-After": "Wed Dec 16 01:01:00 2026"},
+        )
+        with pytest.raises(BomRateLimitError) as exc:
+            await client._api_get("/limited")
+        assert exc.value.retry_after == 60
+
+        # Past HTTP-date clamps to 0.
+        mock_api.get(
+            api_url("/limited"),
+            status=429,
+            headers={"Retry-After": "Wed, 16 Dec 2026 00:55:00 GMT"},
+        )
+        with pytest.raises(BomRateLimitError) as exc:
+            await client._api_get("/limited")
+        assert exc.value.retry_after == 0
+
+
+async def test_api_get_service_unavailable_retry_after(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    path = api_url("/warnings/list")
+    mock_api.get(path, status=503, headers={"Retry-After": "45"})
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warnings(BRISBANE)
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 503
+    assert exc.value.retry_after == 45
+
+    fixed_now = datetime(2026, 12, 16, 1, 0, 0, tzinfo=UTC).timestamp()
+    with patch("bom_weather_api.client.time.time", return_value=fixed_now):
+        mock_api.get(
+            path,
+            status=503,
+            headers={"Retry-After": "Wed, 16 Dec 2026 01:03:00 GMT"},
+        )
+        with pytest.raises(BomResponseError) as exc:
+            await client.get_warnings(BRISBANE)
+        assert type(exc.value) is BomResponseError
+        assert exc.value.status == 503
+        assert exc.value.retry_after == 180
+
+        mock_api.get(
+            path,
+            status=503,
+            headers={"Retry-After": "Wed, 16 Dec 2026 00:59:00 GMT"},
+        )
+        with pytest.raises(BomResponseError) as exc:
+            await client.get_warnings(BRISBANE)
+        assert exc.value.status == 503
+        assert exc.value.retry_after == 0
+
+    mock_api.get(path, status=503, headers={"Retry-After": "9" * 5000})
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warnings(BRISBANE)
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 503
+    assert exc.value.retry_after is None
+
+    mock_api.get(path, status=503)
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warnings(BRISBANE)
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 503
+    assert exc.value.retry_after is None
+
+    # Other 5xx statuses do not extract Retry-After.
+    mock_api.get(path, status=500, headers={"Retry-After": "60"})
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warnings(BRISBANE)
+    assert exc.value.status == 500
     assert exc.value.retry_after is None
 
 
