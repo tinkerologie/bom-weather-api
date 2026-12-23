@@ -35,3 +35,19 @@ _Avoid_: Legacy forecast, app data, enrichment
 **Weather Warning**:
 An active public BoM alert or warning product (identified by a product ID such as `IDQ21013`) affecting a coordinate, excluding cancelled warnings.
 _Avoid_: Advisory, notice, bulletin
+
+**Warning Family**:
+One of the sixteen official Bureau of Meteorology public warning categories (such as Flood Warning, Tropical Cyclone Watch/Warning, or Severe Thunderstorm Warning) identified by its three-letter product type code.
+_Avoid_: Warning class, category code, hazard group
+
+**Warning Details**:
+The full structured content of a Weather Warning product, including its summary, weather situation, affected areas, safety advice, validity period, next issue notice, and reference links.
+_Avoid_: Enrichment, extended payload, full text
+
+**River Height**:
+A single site-linked river level observation included in a Flood Warning, recording the location, water height in metres, and optional change tendency and observation time.
+_Avoid_: Gauge, flood table, stream reading
+
+**Warning Graphic**:
+An image product referenced by a Weather Warning (such as a storm track or hazard map) identified by its Bureau product ID.
+_Avoid_: Attachment, chart, map asset
