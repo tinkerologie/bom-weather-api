@@ -14,11 +14,13 @@ import math
 import re
 import struct
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from defusedxml import ElementTree
 
 from .const import (
+    API_BASE_URL,
     WARNING_MAJOR_SEVERITIES,
     WARNING_MINOR_SEVERITIES,
     WARNING_SHORT_TITLES,
@@ -33,9 +35,12 @@ from .models import (
     HourlyForecast,
     HourlyForecastPoint,
     Observation,
+    RiverHeight,
     Station,
     WarningDetails,
+    WarningImage,
     WeatherWarning,
+    _extract_html,
     bearing_to_compass,
     icon_descriptor,
     strip_html,
@@ -49,6 +54,17 @@ _RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)(?:\s*to\s*(\d+(?:\.\d+)?))?\s*mm")
 _PERCENT_RE = re.compile(r"(\d+)\s*%")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DBF_TERMINATOR = 0x0D
+_MAX_REFERENCE_LINKS: Final = 32
+_MAX_LINK_LENGTH: Final = 2048
+_HTTPS_LINK_RE = re.compile(r"(?<![\w:/])https://[^\s<>\"']+", re.IGNORECASE)
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+_SAFETY_ADVICE_PREFIX_RE = re.compile(
+    r"^safety\s+advice(?::(?:\s+|$)|(?:\s*\n+|$))",
+    re.IGNORECASE,
+)
+_RIVER_TENDENCIES: Final[frozenset[str]] = frozenset({"rising", "falling", "steady"})
+_LINK_IMAGE_RE = re.compile(r"^/products/(ID[A-Z][0-9]{5})$")
+_MAX_WARNING_IMAGES: Final = 8
 
 
 def _float(value: Any, ndigits: int | None = None) -> float | None:
@@ -900,7 +916,167 @@ def _is_cancelled_info(section: Mapping[str, Any]) -> bool:
     return severity is not None and severity.upper() == "CAN"
 
 
-def parse_warning_details(data: Mapping[str, Any]) -> WarningDetails:
+def _add_reference_link(links: dict[str, None], candidate: str) -> None:
+    if (
+        len(links) >= _MAX_REFERENCE_LINKS
+        or not candidate
+        or len(candidate) > _MAX_LINK_LENGTH
+        or candidate in links
+        or "\\" in candidate
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
+    ):
+        return
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return
+    if (
+        parsed.scheme == "https"
+        and parsed.hostname
+        and "." in parsed.hostname
+        and _HOSTNAME_RE.fullmatch(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and port in (None, 443)
+    ):
+        links[candidate] = None
+
+
+def _collect_text_links(links: dict[str, None], text: str) -> None:
+    for match in _HTTPS_LINK_RE.finditer(text):
+        if len(links) >= _MAX_REFERENCE_LINKS:
+            break
+        candidate = match.group().rstrip(".,;:!?")
+        for opening, closing in (("(", ")"), ("[", "]")):
+            while candidate.endswith(closing) and candidate.count(
+                closing
+            ) > candidate.count(opening):
+                candidate = candidate[:-1]
+        _add_reference_link(links, candidate.rstrip(".,;:!?"))
+
+
+def _clean_detail_text(value: Any, links: dict[str, None]) -> str | None:
+    text, hrefs = _extract_html(value, collect_links=True)
+    if text is None:
+        return None
+    for href in hrefs:
+        _add_reference_link(links, href)
+    _collect_text_links(links, text)
+    return text
+
+
+def _section_affected_areas(
+    section: Mapping[str, Any], links: dict[str, None]
+) -> str | None:
+    label = _clean_detail_text(section.get("for_text"), links)
+    raw_area = section.get("area_summary")
+    if isinstance(raw_area, list):
+        area_items = list(
+            dict.fromkeys(
+                item
+                for entry in raw_area
+                if (item := _clean_detail_text(entry, links)) is not None
+            )
+        )
+        area_sep = "\n" if any("\n" in item for item in area_items) else ", "
+        area: str | None = area_sep.join(area_items) or None
+    else:
+        area = _clean_detail_text(raw_area, links)
+    if label is not None and label == area:
+        area = None
+    context_parts = [part for part in (label, area) if part is not None]
+    context_sep = "\n" if any("\n" in part for part in context_parts) else " "
+    context = context_sep.join(context_parts) or None
+    section_parts: dict[str, None] = {}
+    for text in (
+        context,
+        _clean_detail_text(section.get("flood_status"), links),
+        _clean_detail_text(section.get("prediction"), links),
+    ):
+        if text is not None:
+            section_parts[text] = None
+    return "\n".join(section_parts) or None
+
+
+def _strip_safety_advice_heading(advice: str) -> str | None:
+    return _SAFETY_ADVICE_PREFIX_RE.sub("", advice, count=1).strip() or None
+
+
+def _river_site_name(section: Mapping[str, Any]) -> str | None:
+    areas = section.get("area")
+    if not isinstance(areas, list):
+        return None
+    sites: list[Mapping[str, Any]] = []
+    for area in areas:
+        if not isinstance(area, Mapping):
+            return None
+        geocodes = area.get("geocode")
+        if not isinstance(geocodes, list):
+            return None
+        for geocode in geocodes:
+            if not isinstance(geocode, Mapping):
+                return None
+            if geocode.get("type") == "aac:river_obs_site":
+                sites.append(geocode)
+    if len(sites) != 1:
+        return None
+    return strip_html(sites[0].get("name"), single_line=True)
+
+
+def _parse_river_height(section: Mapping[str, Any]) -> RiverHeight | None:
+    section_type = _str(section.get("type"))
+    if section_type is None or section_type.upper() != "WFL":
+        return None
+    rows = section.get("river_site_obs")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping):
+        return None
+    location = _river_site_name(section)
+    row = rows[0]
+    height = _float(row.get("height_m"))
+    if location is None or height is None:
+        return None
+    raw_tendency = _str(row.get("height_change_tendency"))
+    tendency = (
+        raw_tendency.lower()
+        if raw_tendency is not None and raw_tendency.lower() in _RIVER_TENDENCIES
+        else None
+    )
+    return RiverHeight(
+        location=location,
+        height=height,
+        tendency=tendency,
+        observed_at=_datetime(row.get("height_obs_datetime_utc")),
+    )
+
+
+def _parse_warning_image(
+    section: Mapping[str, Any],
+    base_url: str,
+    seen_image_ids: set[str],
+) -> WarningImage | None:
+    if len(seen_image_ids) >= _MAX_WARNING_IMAGES:
+        return None
+    raw_image = section.get("link_image")
+    if not isinstance(raw_image, str):
+        return None
+    image_match = _LINK_IMAGE_RE.fullmatch(raw_image)
+    if image_match is None or (image_id := image_match.group(1)) in seen_image_ids:
+        return None
+    seen_image_ids.add(image_id)
+    return WarningImage(id=image_id, url=f"{base_url}{raw_image}")
+
+
+def _join_paragraphs(values: Sequence[str | None]) -> str | None:
+    distinct = dict.fromkeys(value for value in values if value is not None)
+    return "\n\n".join(distinct) or None
+
+
+def parse_warning_details(
+    data: Mapping[str, Any],
+    *,
+    api_base_url: str = API_BASE_URL,
+) -> WarningDetails:
     """Parse ``/warnings/warning/{product_id}`` into WarningDetails."""
     warning = data.get("warning")
     if not isinstance(warning, Mapping):
@@ -909,25 +1085,52 @@ def parse_warning_details(data: Mapping[str, Any]) -> WarningDetails:
     if warning_id is None:
         raise BomParseError("Warning response has no warning ID")
 
+    base_url = api_base_url.rstrip("/")
+    links: dict[str, None] = {}
     parts: dict[str, None] = {}
+    affected_parts: dict[str, None] = {}
+    river_heights: list[RiverHeight] = []
+    seen_image_ids: set[str] = set()
+    images: list[WarningImage] = []
     raw_info = warning.get("info")
     if isinstance(raw_info, list):
         for section in raw_info:
             if not isinstance(section, Mapping) or _is_cancelled_info(section):
                 continue
             for field in ("summary", "situation"):
-                if (text := strip_html(section.get(field))) is not None:
+                if (text := _clean_detail_text(section.get(field), links)) is not None:
                     parts[text] = None
+            if (area_text := _section_affected_areas(section, links)) is not None:
+                affected_parts[area_text] = None
+            if (river_height := _parse_river_height(section)) is not None:
+                river_heights.append(river_height)
+            if (
+                image := _parse_warning_image(section, base_url, seen_image_ids)
+            ) is not None:
+                images.append(image)
 
-    if not parts:
-        for field in ("advice", "instruction"):
-            if (text := strip_html(warning.get(field))) is not None:
-                parts[text] = None
+    raw_advice = _clean_detail_text(warning.get("advice"), links)
+    advice_contact = _clean_detail_text(warning.get("advice_contact"), links)
+    instruction = _clean_detail_text(warning.get("instruction"), links)
+    validity_period = _clean_detail_text(warning.get("validity_text"), links)
+    next_issue = _clean_detail_text(warning.get("next_issue"), links)
+
+    message = "\n\n".join(parts) or _join_paragraphs((raw_advice, instruction))
+    advice_body = (
+        _strip_safety_advice_heading(raw_advice) if raw_advice is not None else None
+    )
 
     return WarningDetails(
         id=warning_id,
         title=strip_html(warning.get("title"), single_line=True),
-        message="\n\n".join(parts) or None,
+        message=message,
         issued_at=_datetime(_get(data, "meta", "issue_datetime_utc")),
         expires_at=_datetime(warning.get("expires_datetime_utc")),
+        affected_areas="\n\n".join(affected_parts) or None,
+        safety_advice=_join_paragraphs((advice_body, advice_contact, instruction)),
+        validity_period=validity_period,
+        next_issue=next_issue,
+        reference_links=tuple(links),
+        river_heights=tuple(river_heights),
+        images=tuple(images),
     )
