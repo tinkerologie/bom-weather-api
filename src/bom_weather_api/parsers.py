@@ -21,6 +21,7 @@ from defusedxml import ElementTree
 from .const import (
     WARNING_MAJOR_SEVERITIES,
     WARNING_MINOR_SEVERITIES,
+    WARNING_SHORT_TITLES,
     WARNING_TYPES,
 )
 from .exceptions import BomParseError
@@ -862,6 +863,9 @@ def parse_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
             if raw_type is not None
             else None
         )
+        short_title = (
+            WARNING_SHORT_TITLES.get(warning_type) if warning_type is not None else None
+        )
 
         severity_codes = _severity_codes(item.get("severity_code"))
 
@@ -876,7 +880,7 @@ def parse_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
             id=warning_id,
             type=warning_type,
             title=strip_html(item.get("title"), single_line=True),
-            short_title=None,
+            short_title=short_title,
             state=_str(item.get("area_state_code")),
             group_type=_warning_group_type(severity_codes),
             phase=phase,

@@ -759,7 +759,7 @@ async def test_get_warnings(client: BomClient, mock_api: aiointercept) -> None:
     assert warning.id == "IDQ21013"
     assert warning.type == "heatwave_warning"
     assert warning.title == "Heatwave warning"
-    assert warning.short_title is None
+    assert warning.short_title == "Heatwave Warning"
     assert warning.state == "QLD"
     assert warning.group_type == "major"
     assert warning.phase == "alert"
@@ -772,6 +772,41 @@ async def test_get_warnings(client: BomClient, mock_api: aiointercept) -> None:
         "area_type": ["coordinate"],
         "area_code": ["153.02,-27.46"],
     }
+
+
+async def test_get_warnings_maps_all_families_and_short_title(
+    client: BomClient, mock_api: aiointercept
+) -> None:
+    mock_api.get(
+        api_url("/warnings/list"),
+        payload={
+            "warnings": [
+                {"id": "IDQ21001", "type": "WTC", "issue_type": "Alert"},
+                {"id": "IDQ21002", "type": "WTW", "issue_type": "Alert"},
+                {"id": "IDQ21003", "type": "WFT", "issue_type": "Alert"},
+                {"id": "IDQ21004", "type": "WHS", "issue_type": "Alert"},
+                {"id": "IDQ21005", "type": "WFR", "issue_type": "Alert"},
+                {"id": "IDQ21006", "type": "WCH", "issue_type": "Alert"},
+                {"id": "IDQ21007", "type": "WRW", "issue_type": "Alert"},
+                {"id": "IDQ21008", "type": "WBU", "issue_type": "Alert"},
+                {"id": "IDQ21009", "type": "STW", "issue_type": "Alert"},
+                {"id": "IDQ21010", "type": "WCY", "issue_type": "Alert"},
+            ]
+        },
+    )
+    warnings = await client.get_warnings(BRISBANE)
+    assert [(w.type, w.short_title) for w in warnings] == [
+        ("tropical_cyclone_warning", "Tropical Cyclone Watch/Warning"),
+        ("tsunami_warning", "Tsunami Warning"),
+        ("flood_watch", "Flood Watch"),
+        ("hazardous_surf_warning", "Hazardous Surf Warning"),
+        ("frost_warning", "Frost Warning"),
+        ("coastal_hazard_warning", "Coastal Hazard Warning"),
+        ("road_weather_alert", "Road Weather Alert"),
+        ("bushwalkers_weather_alert", "Bushwalkers Weather Alert"),
+        ("severe_thunderstorm_warning", "Severe Thunderstorm Warning"),
+        ("WCY", None),
+    ]
 
 
 async def test_get_warnings_none(client: BomClient, mock_api: aiointercept) -> None:
