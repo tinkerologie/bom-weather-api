@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
+import bom_weather_api
 from bom_weather_api import (
     BomParseError,
     Coordinate,
@@ -25,6 +26,7 @@ from bom_weather_api import (
     icon_descriptor,
     strip_html,
 )
+import bom_weather_api.models
 from bom_weather_api.parsers import (
     AstroDay,
     AstroForecast,
@@ -249,9 +251,13 @@ def test_strip_html_hardening_and_single_line() -> None:
     assert strip_html("<p>Escaped &lt;!-- comment --&gt;</p>") is None
     assert strip_html("<p>Escaped &lt;?xml?&gt;</p>") is None
 
+    # Public API preserves strip_html on both package root and models module.
+    assert bom_weather_api.strip_html is strip_html
+    assert bom_weather_api.models.strip_html is strip_html
+
     # AssertionError from HTMLParser is caught and returns None.
     with patch(
-        "bom_weather_api.models._HtmlTextExtractor.feed",
+        "bom_weather_api._html._HtmlTextExtractor.feed",
         side_effect=AssertionError("malformed declaration"),
     ):
         assert strip_html("<p>Broken</p>") is None
@@ -1965,6 +1971,80 @@ def test_parse_warning_details_reference_links() -> None:
     assert capped.reference_links[-1] == "https://example.com/p/31"
 
 
+def test_parse_warning_details_reference_links_nested_and_oversized() -> None:
+    details = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21062",
+                "info": [
+                    {
+                        "summary": (
+                            "See [info (https://www.bom.gov.au/a)]. "
+                            "Also [ref (https://www.bom.gov.au/b.).]. "
+                            "Wiki [link (https://en.wikipedia.org/wiki/Flood_(Australia))]. "
+                            "Bracketed https://example.com/path[1]. "
+                            f"Many parens https://www.bom.gov.au/fast{')' * 500} "
+                            f"Huge adversarial https://www.bom.gov.au/huge{')' * 50_000}"
+                        ),
+                    }
+                ],
+            }
+        }
+    )
+    assert details.reference_links == (
+        "https://www.bom.gov.au/a",
+        "https://www.bom.gov.au/b",
+        "https://en.wikipedia.org/wiki/Flood_(Australia)",
+        "https://example.com/path[1]",
+        "https://www.bom.gov.au/fast",
+    )
+
+
+def test_parse_warning_details_reference_links_hostname_and_scheme() -> None:
+    label_64 = "a" * 64
+    host_254 = f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 58}.com"
+    host_253 = f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 57}.com"
+    assert len(host_254) == 254
+    assert len(host_253) == 253
+
+    details = parse_warning_details(
+        {
+            "warning": {
+                "id": "IDQ21063",
+                "advice": (
+                    '<p><a href="HTTPS://www.bom.gov.au/a">BoM</a> '
+                    '<a href="https://127.0.0.1/status">IPv4</a> '
+                    '<a href="https://example.123/a">NumTLD</a> '
+                    '<a href="https://./a">Dot</a> '
+                    '<a href="https://../a">DotDot</a> '
+                    '<a href="https://.com/a">LeadDot</a> '
+                    '<a href="https://a..b/a">EmptyLabel</a> '
+                    '<a href="https://example.com./a">TrailDot</a> '
+                    '<a href="https://-a.b/a">LeadHyphen</a> '
+                    '<a href="https://a-.b/a">TrailHyphen</a> '
+                    '<a href="https://a.-b/a">TldHyphen</a> '
+                    f'<a href="https://{label_64}.com/a">LongLabel</a> '
+                    f'<a href="https://{host_254}/a">LongHost</a> '
+                    '<a href="https://[::1]/a">IPv6</a> '
+                    f'<a href="https://{host_253}/ok">MaxHost</a> '
+                    '<a href="https://a-1.b/ok">ShortValid</a></p>'
+                ),
+                "instruction": (
+                    "Duplicate https://www.bom.gov.au/a and "
+                    "Https://www.ses.qld.gov.au/Flood and "
+                    "https://www.ses.qld.gov.au/Flood."
+                ),
+            }
+        }
+    )
+    assert details.reference_links == (
+        "https://www.bom.gov.au/a",
+        f"https://{host_253}/ok",
+        "https://a-1.b/ok",
+        "https://www.ses.qld.gov.au/Flood",
+    )
+
+
 def test_parse_warning_details_river_heights() -> None:
     details = parse_warning_details(
         {
@@ -2336,6 +2416,29 @@ def test_parse_warning_details_sections_dedup_and_html_stripping() -> None:
                         "summary": "<p>Cancelled by severity</p>",
                     },
                     {
+                        "severity_code": ["CAN"],
+                        "type": "WFL",
+                        "summary": "<p>Cancelled by list severity https://cancelled.example.com/list</p>",
+                        "situation": "<p>Cancelled situation</p>",
+                        "area_summary": "Cancelled district",
+                        "link_image": "/products/IDQ21099",
+                        "area": [
+                            {
+                                "geocode": [
+                                    {
+                                        "type": "aac:river_obs_site",
+                                        "name": "Cancelled List Gauge",
+                                    }
+                                ]
+                            }
+                        ],
+                        "river_site_obs": [{"height_m": 5.0}],
+                    },
+                    {
+                        "severity_code": ["SEV", "CAN"],
+                        "summary": "<p>Partially cancelled stays active.</p>",
+                    },
+                    {
                         "phase": "REN",
                         "severity_code": "SEV",
                         "summary": "<p>Damaging winds likely.</p><style>.a{}</style>",
@@ -2353,8 +2456,15 @@ def test_parse_warning_details_sections_dedup_and_html_stripping() -> None:
     assert details.id == "IDQ21047"
     assert details.title == "Severe Thunderstorm Warning for HEAVY RAINFALL"
     assert details.message == (
-        "Damaging winds likely.\n\nStorm moving east.\n\nHeavy rainfall possible."
+        "Partially cancelled stays active.\n\n"
+        "Damaging winds likely.\n\n"
+        "Storm moving east.\n\n"
+        "Heavy rainfall possible."
     )
+    assert details.affected_areas is None
+    assert details.river_heights == ()
+    assert details.images == ()
+    assert details.reference_links == ()
 
 
 def test_parse_warning_details_fallback_advice_instruction_and_ref_id() -> None:

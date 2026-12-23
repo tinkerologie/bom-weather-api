@@ -1366,7 +1366,7 @@ async def test_api_get_rate_limit(client: BomClient, mock_api: aiointercept) -> 
         await client._api_get("/limited")
     assert exc.value.retry_after == 0
 
-    for bad_value in ("bad", "-5", "Wed, 99 Oct 2026 07:28:00 GMT"):
+    for bad_value in ("bad", "-5", "Wed, 99 Oct 2026 07:28:00 GMT", "9" * 5000):
         mock_api.get(
             api_url("/limited"), status=429, headers={"Retry-After": bad_value}
         )
@@ -1441,6 +1441,13 @@ async def test_api_get_service_unavailable_retry_after(
             await client.get_warnings(BRISBANE)
         assert exc.value.status == 503
         assert exc.value.retry_after == 0
+
+    mock_api.get(path, status=503, headers={"Retry-After": "9" * 5000})
+    with pytest.raises(BomResponseError) as exc:
+        await client.get_warnings(BRISBANE)
+    assert type(exc.value) is BomResponseError
+    assert exc.value.status == 503
+    assert exc.value.retry_after is None
 
     mock_api.get(path, status=503)
     with pytest.raises(BomResponseError) as exc:
