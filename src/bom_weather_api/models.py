@@ -311,6 +311,8 @@ class WeatherWarning:
     id: str
     type: str | None = None
     """Warning type, e.g. ``flood_warning``."""
+    type_code: str | None = None
+    """Original BoM Warning Family code, e.g. ``WFL`` or ``WCH``."""
     title: str | None = None
     short_title: str | None = None
     state: str | None = None

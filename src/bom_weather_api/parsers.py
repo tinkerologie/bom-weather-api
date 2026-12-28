@@ -889,11 +889,15 @@ def parse_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
             continue
 
         raw_type = _str(item.get("type"))
-        warning_type = (
-            WARNING_TYPES.get(raw_type.upper(), raw_type)
-            if raw_type is not None
-            else None
-        )
+        warning_type: str | None = None
+        type_code: str | None = None
+        if raw_type is not None:
+            lower_type = raw_type.lower()
+            if lower_type in WARNING_SHORT_TITLES:
+                warning_type = lower_type
+            else:
+                type_code = raw_type
+                warning_type = WARNING_TYPES.get(raw_type.upper(), raw_type)
         short_title = (
             WARNING_SHORT_TITLES.get(warning_type) if warning_type is not None else None
         )
@@ -910,6 +914,7 @@ def parse_warnings(data: Mapping[str, Any]) -> list[WeatherWarning]:
         warning = WeatherWarning(
             id=warning_id,
             type=warning_type,
+            type_code=type_code,
             title=strip_html(item.get("title"), single_line=True),
             short_title=short_title,
             state=_str(item.get("area_state_code")),

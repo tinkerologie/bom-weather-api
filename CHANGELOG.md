@@ -6,6 +6,15 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- Added `WeatherWarning.type_code` to preserve BoM's original Warning Family
+  code (such as `"WCH"`, legacy `"STW"`, or unknown codes) alongside the
+  normalised `WeatherWarning.type`. Already-normalised canonical Warning Family
+  names keep `type_code=None` rather than reverse-mapping.
+
 ### Fixed
 
 - FTP downloads now stop with `BomParseError` if the response exceeds 16 MiB.

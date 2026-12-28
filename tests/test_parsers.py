@@ -1593,6 +1593,7 @@ def test_parse_warnings_fixture() -> None:
     warning = warnings[0]
     assert warning.id == "IDQ21013"
     assert warning.type == "heatwave_warning"
+    assert warning.type_code == "WHW"
     assert warning.title == "Heatwave warning"
     assert warning.short_title == "Heatwave Warning"
     assert warning.state == "QLD"
@@ -1606,41 +1607,45 @@ def test_parse_warnings_fixture() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "expected_type", "expected_short_title"),
+    ("code", "expected_type", "expected_type_code", "expected_short_title"),
     [
-        ("WBU", "bushwalkers_weather_alert", "Bushwalkers Weather Alert"),
-        ("WCH", "coastal_hazard_warning", "Coastal Hazard Warning"),
-        ("WFW", "fire_weather_warning", "Fire Weather Warning"),
-        ("WFL", "flood_warning", "Flood Warning"),
-        ("WFT", "flood_watch", "Flood Watch"),
-        ("WFR", "frost_warning", "Frost Warning"),
-        ("WHS", "hazardous_surf_warning", "Hazardous Surf Warning"),
-        ("WHW", "heatwave_warning", "Heatwave Warning"),
-        ("WMS", "marine_wind_warning", "Marine Wind Warning"),
-        ("WOW", "ocean_wind_warning", "Ocean Wind Warning"),
-        ("WRW", "road_weather_alert", "Road Weather Alert"),
-        ("WST", "severe_thunderstorm_warning", "Severe Thunderstorm Warning"),
-        ("STW", "severe_thunderstorm_warning", "Severe Thunderstorm Warning"),
-        ("WSW", "severe_weather_warning", "Severe Weather Warning"),
-        ("SWW", "severe_weather_warning", "Severe Weather Warning"),
-        ("WSG", "sheep_graziers_warning", "Sheep Graziers Warning"),
-        ("WTC", "tropical_cyclone_warning", "Tropical Cyclone Watch/Warning"),
-        ("WTW", "tsunami_warning", "Tsunami Warning"),
-        ("whw", "heatwave_warning", "Heatwave Warning"),
-        (" wtc ", "tropical_cyclone_warning", "Tropical Cyclone Watch/Warning"),
-        ("WCY", "WCY", None),
-        ("   ", None, None),
-        (None, None, None),
+        ("WBU", "bushwalkers_weather_alert", "WBU", "Bushwalkers Weather Alert"),
+        ("WCH", "coastal_hazard_warning", "WCH", "Coastal Hazard Warning"),
+        ("WFW", "fire_weather_warning", "WFW", "Fire Weather Warning"),
+        ("WFL", "flood_warning", "WFL", "Flood Warning"),
+        ("WFT", "flood_watch", "WFT", "Flood Watch"),
+        ("WFR", "frost_warning", "WFR", "Frost Warning"),
+        ("WHS", "hazardous_surf_warning", "WHS", "Hazardous Surf Warning"),
+        ("WHW", "heatwave_warning", "WHW", "Heatwave Warning"),
+        ("WMS", "marine_wind_warning", "WMS", "Marine Wind Warning"),
+        ("WOW", "ocean_wind_warning", "WOW", "Ocean Wind Warning"),
+        ("WRW", "road_weather_alert", "WRW", "Road Weather Alert"),
+        ("WST", "severe_thunderstorm_warning", "WST", "Severe Thunderstorm Warning"),
+        ("STW", "severe_thunderstorm_warning", "STW", "Severe Thunderstorm Warning"),
+        ("WSW", "severe_weather_warning", "WSW", "Severe Weather Warning"),
+        ("SWW", "severe_weather_warning", "SWW", "Severe Weather Warning"),
+        ("WSG", "sheep_graziers_warning", "WSG", "Sheep Graziers Warning"),
+        ("WTC", "tropical_cyclone_warning", "WTC", "Tropical Cyclone Watch/Warning"),
+        ("WTW", "tsunami_warning", "WTW", "Tsunami Warning"),
+        ("whw", "heatwave_warning", "whw", "Heatwave Warning"),
+        (" wtc ", "tropical_cyclone_warning", "wtc", "Tropical Cyclone Watch/Warning"),
+        ("WCY", "WCY", "WCY", None),
+        ("flood_warning", "flood_warning", None, "Flood Warning"),
+        ("Flood_Warning", "flood_warning", None, "Flood Warning"),
+        ("   ", None, None, None),
+        (None, None, None, None),
     ],
 )
 def test_parse_warnings_type_mapping(
     code: str | None,
     expected_type: str | None,
+    expected_type_code: str | None,
     expected_short_title: str | None,
 ) -> None:
     warnings = parse_warnings({"warnings": [{"id": "IDQ21013", "type": code}]})
     assert len(warnings) == 1
     assert warnings[0].type == expected_type
+    assert warnings[0].type_code == expected_type_code
     assert warnings[0].short_title == expected_short_title
 
 
