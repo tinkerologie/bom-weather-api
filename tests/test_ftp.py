@@ -13,6 +13,7 @@ import pytest
 from bom_weather_api import (
     BomConnectionError,
     BomNotFoundError,
+    BomParseError,
     BomTimeoutError,
     FtpTransport,
 )
@@ -38,9 +39,24 @@ async def ftp_server(tmp_path: Path) -> AsyncIterator[int]:
         await server.close()
 
 
-async def test_fetch(ftp_server: int) -> None:
+@pytest.mark.parametrize("limit", [120000, 120001])
+async def test_fetch(ftp_server: int, limit: int) -> None:
     transport = FtpTransport("127.0.0.1", port=ftp_server, timeout=10)
-    assert await transport.fetch("/anon/file.txt") == b"hello " * 20000
+    with patch("bom_weather_api.ftp.MAX_FTP_RESPONSE_BYTES", limit):
+        assert await transport.fetch("/anon/file.txt") == b"hello " * 20000
+
+
+@pytest.mark.parametrize("limit", [1, 119999])
+async def test_fetch_exceeds_size_limit(ftp_server: int, limit: int) -> None:
+    transport = FtpTransport("127.0.0.1", port=ftp_server, timeout=10)
+    with (
+        patch("bom_weather_api.ftp.MAX_FTP_RESPONSE_BYTES", limit),
+        patch.object(
+            aioftp.Client, "quit", side_effect=AssertionError("QUIT after abort")
+        ),
+        pytest.raises(BomParseError, match="Response too large"),
+    ):
+        await transport.fetch("/anon/file.txt")
 
 
 async def test_fetch_missing_file(ftp_server: int) -> None:

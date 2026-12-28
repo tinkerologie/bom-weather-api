@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from typing import Protocol
 
 import aioftp
 
-from .const import DEFAULT_TIMEOUT, FTP_HOST
-from .exceptions import BomConnectionError, BomNotFoundError, BomTimeoutError
+from .const import DEFAULT_TIMEOUT, FTP_HOST, MAX_FTP_RESPONSE_BYTES
+from .exceptions import (
+    BomConnectionError,
+    BomNotFoundError,
+    BomParseError,
+    BomTimeoutError,
+)
 
 # FTP reply code for "file unavailable".
 _FILE_UNAVAILABLE = "550"
@@ -40,15 +46,19 @@ class FtpTransport:
         """Download a file using an anonymous FTP session."""
         try:
             async with asyncio.timeout(self._timeout):
-                async with aioftp.Client.context(
-                    self._host,
-                    self._port,
-                    socket_timeout=self._timeout,
-                ) as client:
+                # QUIT can read a pending transfer error after an early abort.
+                with closing(aioftp.Client(socket_timeout=self._timeout)) as client:
+                    await client.connect(self._host, self._port)
+                    await client.login()
                     await _ensure_exists(client, path)
                     async with client.download_stream(path) as stream:
-                        chunks = [block async for block in stream.iter_by_block()]
-                    return b"".join(chunks)
+                        buf = bytearray()
+                        async for block in stream.iter_by_block():
+                            if len(buf) + len(block) > MAX_FTP_RESPONSE_BYTES:
+                                raise BomParseError(f"Response too large for {path}")
+                            buf.extend(block)
+                    await client.quit()
+                    return bytes(buf)
         except TimeoutError as err:
             raise BomTimeoutError(f"Timeout downloading {path}") from err
         except aioftp.StatusCodeError as err:

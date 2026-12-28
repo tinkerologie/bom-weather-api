@@ -141,19 +141,32 @@ def _dbf_records(content: bytes) -> Iterator[dict[str, str]]:
     """Yield the records of a dBase III file as dicts of stripped strings."""
     try:
         count, header_len, record_len = struct.unpack_from("<IHH", content, 4)
+        if not 33 <= header_len <= len(content) or record_len == 0:
+            raise BomParseError("Invalid DBF header")
+
         fields: list[tuple[str, int]] = []
+        width = 1  # Deletion flag.
         offset = 32
         while content[offset] != _DBF_TERMINATOR:
+            # Leave room for the descriptor terminator inside the header.
+            if offset + 32 >= header_len:
+                raise BomParseError("Invalid DBF header")
             name = content[offset : offset + 11].split(b"\0", 1)[0].decode("ascii")
-            fields.append((name, content[offset + 16]))
+            length = content[offset + 16]
+            width += length
+            if not length or width > record_len:
+                raise BomParseError("Invalid DBF field length")
+            fields.append((name, length))
             offset += 32
-    except (struct.error, IndexError, UnicodeDecodeError) as err:
+    except (struct.error, UnicodeDecodeError) as err:
         raise BomParseError("Invalid DBF header") from err
 
+    # Preserve complete records in truncated files without trusting the count.
+    count = min(count, (len(content) - header_len) // record_len)
     for index in range(count):
         start = header_len + index * record_len
         record = content[start : start + record_len]
-        if len(record) < record_len or record[:1] == b"*":
+        if record[:1] == b"*":
             continue
         position = 1
         values: dict[str, str] = {}

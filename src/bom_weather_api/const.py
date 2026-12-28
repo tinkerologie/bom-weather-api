@@ -23,6 +23,7 @@ DEFAULT_USER_AGENT: Final = f"bom-weather-api/{__version__}"
 PLACE_CACHE_TTL: Final = 24 * 60 * 60
 ASTRO_CACHE_TTL: Final = 15 * 60
 MAX_API_RESPONSE_BYTES: Final = 2 * 1024 * 1024
+MAX_FTP_RESPONSE_BYTES: Final = 16 * 1024 * 1024
 
 # AAC prefix -> state product identifier prefix. ACT locations use NSW codes.
 STATE_PREFIXES: Final[dict[str, str]] = {

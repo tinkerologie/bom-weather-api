@@ -850,6 +850,39 @@ def _dbf(records: list[bytes]) -> bytes:
     return bytes(header) + b"\x0d" + b"".join(records)
 
 
+@pytest.mark.parametrize(
+    ("header_len", "record_len"),
+    [(0, 31), (32, 31), (65535, 31), (193, 0), (192, 31), (193, 30)],
+)
+def test_dbf_invalid_record_boundaries(header_len: int, record_len: int) -> None:
+    content = bytearray(_dbf([]))
+    struct.pack_into("<HH", content, 8, header_len, record_len)
+    with pytest.raises(BomParseError, match="Invalid DBF"):
+        parse_locations(bytes(content))
+
+
+@pytest.mark.parametrize("offset", [32 + 16, 192])
+def test_dbf_zero_width_or_missing_terminator(offset: int) -> None:
+    content = bytearray(_dbf([]))
+    content[offset] = 0
+    with pytest.raises(BomParseError, match="Invalid DBF"):
+        parse_locations(bytes(content))
+
+
+def test_dbf_excessive_record_count() -> None:
+    content = bytearray(_dbf([b" 1QLD_PT001Bundaberg -27.5153.0"]))
+    struct.pack_into("<I", content, 4, 0xFFFFFFFF)
+
+    # Fail before an unbounded loop can stall the test suite.
+    def bounded_range(stop: int) -> range:
+        assert stop <= 1
+        return range(stop)
+
+    with patch("bom_weather_api.parsers.range", bounded_range, create=True):
+        locations = parse_locations(bytes(content) + b"\x1a")
+    assert [loc.aac for loc in locations] == ["QLD_PT001"]
+
+
 def test_parse_locations_record_handling() -> None:
     def record(flag: bytes, aac: bytes, name: bytes) -> bytes:
         return flag + b"1" + aac.ljust(9) + name.ljust(10) + b"-27.5" + b"153.0"

@@ -6,6 +6,13 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- FTP downloads now stop with `BomParseError` if the response exceeds 16 MiB.
+- The forecast locations parser now validates DBF field boundaries and stops
+  at the last complete record when the header overstates the record count.
+  Earlier locations are still returned if the final record is truncated.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
